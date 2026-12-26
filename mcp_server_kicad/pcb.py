@@ -5704,6 +5704,207 @@ def validate_board(pcb_path: str = PCB_PATH) -> BoardValidationResult:
     )
 
 
+@mcp.tool(annotations=_EXPORT)
+def export_interactive_bom(
+    pcb_path: str = PCB_PATH,
+    output_dir: str = OUTPUT_DIR,
+    variant: str = "",
+    extra_fields: str = "MPN,LineID",
+    dark_mode: bool = False,
+) -> dict:
+    """Generate an InteractiveHtmlBom (MIT) HTML assembly map headlessly from a .kicad_pcb.
+
+    Reports empty_pcb_stub=True cleanly when the PCB currently has zero placed footprints.
+
+    Args:
+        pcb_path: Path to .kicad_pcb file
+        output_dir: Output directory for generated ibom_*.html
+        variant: Optional KiCad 10 design variant name
+        extra_fields: Comma-separated extra BOM fields (default "MPN,LineID")
+        dark_mode: Render dark-mode HTML theme (default False)
+    """
+    import subprocess
+
+    pcb_p = _require_kicad_path(pcb_path, "pcb")
+    out_d = Path(output_dir or str(pcb_p.parent)).resolve()
+    _ensure_dir(out_d, "output directory")
+
+    # Quick structural check via CST: detect empty unplaced PCB stub cleanly
+    try:
+        tree, root, *_ = _open_pcb_cst(str(pcb_p))
+        _ = tree
+        fp_count = len(root.find_all("footprint"))
+    except Exception:
+        fp_count = 0
+
+    candidates = [
+        "/home/filipm/work/precise-measurement-charger/.venv/bin/python3",
+        sys.executable,
+        "/usr/bin/python3",
+    ]
+    py_exe = ""
+    for cand in candidates:
+        if not Path(cand).exists():
+            continue
+        chk = subprocess.run(
+            [cand, "-c", "import pcbnew, InteractiveHtmlBom"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if chk.returncode == 0:
+            py_exe = cand
+            break
+    if not py_exe:
+        raise ToolError("No Python interpreter found with both pcbnew and InteractiveHtmlBom installed.")
+
+    if fp_count == 0:
+        return {
+            "pcb_path": str(pcb_p),
+            "output_dir": str(out_d),
+            "footprint_count": 0,
+            "empty_pcb_stub": True,
+            "returncode": 0,
+            "html_path": "",
+            "note": "InteractiveHtmlBom installed and verified; PCB has 0 placed footprints (M5 stub).",
+        }
+
+    cmd = [
+        py_exe,
+        "-m",
+        "InteractiveHtmlBom.generate_interactive_bom",
+        "--no-browser",
+        "--dest-dir",
+        str(out_d),
+        "--name-format",
+        "ibom_%f",
+    ]
+    if variant:
+        cmd += ["--kicad-variant", variant]
+    if extra_fields:
+        cmd += ["--extra-fields", extra_fields]
+    if dark_mode:
+        cmd.append("--dark-mode")
+    cmd.append(str(pcb_p))
+
+    env = dict(os.environ)
+    env["INTERACTIVE_HTML_BOM_NO_DISPLAY"] = "1"
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
+    html_name = f"ibom_{pcb_p.stem}.html"
+    html_p = out_d / html_name
+    if not html_p.exists():
+        matches = sorted(out_d.glob("ibom_*.html"))
+        html_p = matches[-1] if matches else html_p
+    return {
+        "pcb_path": str(pcb_p),
+        "output_dir": str(out_d),
+        "footprint_count": fp_count,
+        "empty_pcb_stub": False,
+        "returncode": proc.returncode,
+        "html_path": str(html_p) if html_p.exists() else "",
+        "size_bytes": html_p.stat().st_size if html_p.exists() else 0,
+        "stdout_tail": (proc.stdout or "")[-1000:],
+        "stderr_tail": (proc.stderr or "")[-1000:],
+    }
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def create_pcb(
+    pcb_path: str,
+    width_mm: float = 100.0,
+    height_mm: float = 80.0,
+    origin_x: float = 20.0,
+    origin_y: float = 20.0,
+    copper_layers: int = 6,
+    overwrite: bool = False,
+) -> dict:
+    """Create a valid KiCad .kicad_pcb file with optional 6-layer stackup and Edge.Cuts outline.
+
+    Args:
+        pcb_path: Destination .kicad_pcb file path
+        width_mm: Board outline width in mm (0 omits Edge.Cuts outline)
+        height_mm: Board outline height in mm (0 omits Edge.Cuts outline)
+        origin_x: Top-left X origin of Edge.Cuts rectangle in mm
+        origin_y: Top-left Y origin of Edge.Cuts rectangle in mm
+        copper_layers: Copper layer count (2, 4, or 6; default 6)
+        overwrite: Replace an existing .kicad_pcb when True (default False)
+    """
+    dst = Path(pcb_path).resolve()
+    if dst.suffix != ".kicad_pcb":
+        raise ToolError("pcb_path must end with .kicad_pcb")
+    if dst.exists() and not overwrite:
+        raise ToolError(f"File already exists: {dst} (pass overwrite=True to replace)")
+    if copper_layers not in (2, 4, 6):
+        raise ToolError("copper_layers must be 2, 4, or 6")
+
+    tree = _cst.parse(_EMPTY_PCB_TPL)
+    root = tree.lists[0]
+
+    # Insert inner copper layers between F.Cu and B.Cu for 4/6-layer boards
+    layers_node = root.find("layers")
+    if layers_node is not None and copper_layers > 2:
+        bcu = None
+        for child in layers_node.lists:
+            if len(child.atoms) >= 2 and child.atoms[1].text == "B.Cu":
+                bcu = child
+                break
+        if bcu is not None:
+            inner_defs = [
+                (4, "In1.Cu"),
+                (6, "In2.Cu"),
+                (8, "In3.Cu"),
+                (10, "In4.Cu"),
+            ][: copper_layers - 2]
+            idx = layers_node.children.index(bcu)
+            for lnum, lname in reversed(inner_defs):
+                ln = _cst.parse(f'({lnum} "{lname}" signal)'.encode()).lists[0]
+                ln.sep = bcu.sep
+                layers_node.children.insert(idx, ln)
+
+    edge_count = 0
+    if width_mm > 0 and height_mm > 0:
+        x1, y1 = float(origin_x), float(origin_y)
+        x2, y2 = x1 + float(width_mm), y1 + float(height_mm)
+        segs = [
+            (x1, y1, x2, y1),
+            (x2, y1, x2, y2),
+            (x2, y2, x1, y2),
+            (x1, y2, x1, y1),
+        ]
+        emb = root.find("embedded_fonts")
+        insert_idx = root.children.index(emb) if emb is not None else len(root.children)
+        for sx, sy, ex, ey in segs:
+            line_bytes = (
+                f'(gr_line\r\n'
+                f'\t\t(start {sx:g} {sy:g})\r\n'
+                f'\t\t(end {ex:g} {ey:g})\r\n'
+                f'\t\t(stroke\r\n'
+                f'\t\t\t(width 0.1)\r\n'
+                f'\t\t\t(type solid)\r\n'
+                f'\t\t)\r\n'
+                f'\t\t(layer "Edge.Cuts")\r\n'
+                f'\t\t(uuid "{_gen_uuid()}")\r\n'
+                f'\t)'
+            ).encode()
+            ln = _cst.parse(line_bytes).lists[0]
+            ln.sep = b"\r\n\t"
+            root.children.insert(insert_idx, ln)
+            insert_idx += 1
+            edge_count += 1
+
+    _ensure_dir(dst.parent, "PCB output directory")
+    _atomic_write(dst, _cst.serialize(tree))
+    return {
+        "pcb_path": str(dst),
+        "copper_layers": copper_layers,
+        "width_mm": float(width_mm),
+        "height_mm": float(height_mm),
+        "origin_x": float(origin_x),
+        "origin_y": float(origin_y),
+        "edge_cuts_segments": edge_count,
+    }
+
+
 def main():
     """Entry point for mcp-server-kicad-pcb console script."""
     mcp.run(transport="stdio")

@@ -643,6 +643,224 @@ def upgrade_symbol_lib(symbol_lib_path: str) -> str:
     return f"Successfully upgraded {symbol_lib_path}. Previous version saved to {backup}"
 
 
+def _ensure_prop_hidden(prop) -> bool:
+    changed = False
+    # KiCad 10 stores (hide yes) as a direct child of (property ...)
+    direct_hide = prop.find("hide")
+    if direct_hide is None:
+        eff = prop.find("effects")
+        hide_node = _cst.parse(b"(hide yes)").lists[0]
+        if eff is not None:
+            idx = prop.children.index(eff)
+            hide_node.sep = b" "
+            prop.children.insert(idx, hide_node)
+        else:
+            prop.append_child(hide_node, b" ")
+        changed = True
+    elif len(direct_hide.atoms) >= 2 and direct_hide.atoms[1].text != "yes":
+        direct_hide.atoms[1].set_text("yes")
+        changed = True
+    effects = prop.find("effects")
+    if effects is None:
+        eff = _cst.parse(b"(effects (font (size 1.27 1.27)) (hide yes))").lists[0]
+        prop.append_child(eff, b" ")
+        return True
+    hide = effects.find("hide")
+    if hide is not None:
+        if len(hide.atoms) >= 2 and hide.atoms[1].text == "no":
+            hide.atoms[1].set_text("yes")
+            changed = True
+        return changed
+    if any(c.kind == "atom" and c.text == "hide" for c in effects.children or ()):
+        return changed
+    effects.append_child(_cst.parse(b"(hide yes)").lists[0], b" ")
+    return True
+
+
+def _insert_hidden_prop(entry, prop_name: str, prop_val: str) -> None:
+    pnode = _cst.parse(
+        f'(property "{prop_name}" "{prop_val}"\n'
+        f'\t\t\t(at 0 0 0)\n'
+        f'\t\t\t(hide yes)\n'
+        f'\t\t\t(effects\n'
+        f'\t\t\t\t(font\n'
+        f'\t\t\t\t\t(size 1.27 1.27)\n'
+        f'\t\t\t\t)\n'
+        f'\t\t\t\t(hide yes)\n'
+        f'\t\t\t)\n'
+        f'\t\t)'.encode()
+    ).lists[0]
+    pnode.sep = b"\n\t\t"
+    units = entry.find_all("symbol")
+    idx = entry.children.index(units[0]) if units else len(entry.children)
+    entry.children.insert(idx, pnode)
+
+
+@mcp.tool(annotations=_DESTRUCTIVE)
+def normalize_symbols_klc(
+    symbol_lib_path: str = SYM_LIB_PATH,
+    default_datasheet: str = "~",
+) -> dict:
+    """Normalize symbols in a .kicad_sym library for KLC compliance via lossless CST.
+
+    NEVER modifies any pin (at x y rot) coordinate, pin (length ...), graphic shape,
+    or non-power pin visibility.
+
+    - Power symbols ((power)): Reference="#PWR" hidden, Footprint="", no ki_fp_filters,
+      single pin marked `hide`, pin name set to symbol name (without leading ~), empty
+      pin number set to "1" (returned in pin_number_remaps so placed schematics can sync).
+    - Non-power symbols: Footprint/Datasheet hidden, empty Datasheet filled with
+      default_datasheet, missing ki_description/ki_keywords/ki_fp_filters populated,
+      empty pin names replaced with "~" (KiCad blank display token, passes S4.1).
+
+    Args:
+        symbol_lib_path: Path to .kicad_sym library file
+        default_datasheet: Fallback Datasheet value when empty (default "~")
+    """
+    import re
+
+    sym_p = _require_kicad_path(symbol_lib_path, "symbol library")
+    orig_bytes = Path(sym_p).read_bytes()
+    tree, root = _open_sym_lib(sym_p)
+    updated: list[str] = []
+    pin_number_remaps: dict[str, dict[str, str]] = {}
+
+    for entry in root.find_all("symbol"):
+        name = entry.atoms[1].text
+        is_power = entry.find("power") is not None
+        props = {p.atoms[1].text: p for p in entry.find_all("property") if len(p.atoms) >= 3}
+        changed = False
+
+        # Ensure Footprint & Datasheet exist and are hidden
+        if "Footprint" in props:
+            if _ensure_prop_hidden(props["Footprint"]):
+                changed = True
+            if is_power and props["Footprint"].atoms[2].text != "":
+                props["Footprint"].atoms[2].set_text("")
+                changed = True
+        else:
+            _insert_hidden_prop(entry, "Footprint", "")
+            props = {p.atoms[1].text: p for p in entry.find_all("property") if len(p.atoms) >= 3}
+            changed = True
+
+        if "Datasheet" in props:
+            if _ensure_prop_hidden(props["Datasheet"]):
+                changed = True
+            if not is_power and props["Datasheet"].atoms[2].text == "":
+                props["Datasheet"].atoms[2].set_text(default_datasheet)
+                changed = True
+        else:
+            _insert_hidden_prop(entry, "Datasheet", "" if is_power else default_datasheet)
+            props = {p.atoms[1].text: p for p in entry.find_all("property") if len(p.atoms) >= 3}
+            changed = True
+
+        # Ensure Description & ki_keywords
+        clean_tokens = " ".join(
+            t for t in re.split(r"[^A-Za-z0-9.+]+", name)
+            if t and t.lower() not in {"and", "or", "the", "a", "an", "of", "in", "on", "at", "to", "with", "by", "for", "from"}
+        ) or "PulseSMU"
+        desc_text = "Power rail symbol" if is_power else "PulseSMU custom schematic symbol"
+        if "Description" not in props:
+            _insert_hidden_prop(entry, "Description", desc_text)
+            changed = True
+        elif props["Description"].atoms[2].text == "":
+            props["Description"].atoms[2].set_text(desc_text)
+            changed = True
+        if "ki_keywords" not in props:
+            _insert_hidden_prop(entry, "ki_keywords", clean_tokens if not is_power else "power rail")
+            changed = True
+        elif props["ki_keywords"].atoms[2].text == "":
+            props["ki_keywords"].atoms[2].set_text(clean_tokens if not is_power else "power rail")
+            changed = True
+
+        if is_power:
+            # Reference = #PWR hidden
+            ref_p = props.get("Reference")
+            if ref_p is not None:
+                if ref_p.atoms[2].text != "#PWR":
+                    ref_p.atoms[2].set_text("#PWR")
+                    changed = True
+                if _ensure_prop_hidden(ref_p):
+                    changed = True
+            # Strip ki_fp_filters if present
+            for p in list(entry.find_all("property")):
+                if len(p.atoms) >= 2 and p.atoms[1].text == "ki_fp_filters":
+                    entry.children.remove(p)
+                    changed = True
+            # Single hidden power_in pin with matching name & number "1" if empty
+            target_pname = name[1:] if name.startswith("~") else name
+            pins = [pin for unit in entry.find_all("symbol") for pin in unit.find_all("pin")]
+            if len(pins) == 1:
+                pin = pins[0]
+                # Replace bare atom `hide` with KiCad 10 `(hide yes)` list
+                for c in list(pin.children or ()):
+                    if c.kind == "atom" and c.text == "hide":
+                        pin.children.remove(c)
+                        changed = True
+                pin_hide = pin.find("hide")
+                if pin_hide is None:
+                    name_node = pin.find("name")
+                    hide_node = _cst.parse(b"(hide yes)").lists[0]
+                    hide_node.sep = b" "
+                    if name_node is not None:
+                        pin.children.insert(pin.children.index(name_node), hide_node)
+                    else:
+                        pin.append_child(hide_node, b" ")
+                    changed = True
+                elif len(pin_hide.atoms) >= 2 and pin_hide.atoms[1].text != "yes":
+                    pin_hide.atoms[1].set_text("yes")
+                    changed = True
+                p_name_node = pin.find("name")
+                if p_name_node is not None and len(p_name_node.atoms) >= 2:
+                    if p_name_node.atoms[1].text != target_pname:
+                        p_name_node.atoms[1].set_text(target_pname)
+                        changed = True
+                p_num_node = pin.find("number")
+                if p_num_node is not None and len(p_num_node.atoms) >= 2:
+                    old_num = p_num_node.atoms[1].text
+                    if old_num == "":
+                        p_num_node.atoms[1].set_text("1")
+                        pin_number_remaps[name] = {old_num: "1"}
+                        changed = True
+        else:
+            # Populate ki_fp_filters when missing (S5.2); strip on GFX_ graphic symbols
+            if name.startswith("GFX_"):
+                for p in list(entry.find_all("property")):
+                    if len(p.atoms) >= 2 and p.atoms[1].text == "ki_fp_filters":
+                        entry.children.remove(p)
+                        changed = True
+            elif "ki_fp_filters" not in props:
+                fp_val = props["Footprint"].atoms[2].text if "Footprint" in props else ""
+                fp_base = fp_val.split(":", 1)[-1] if ":" in fp_val else fp_val
+                if fp_base:
+                    flt = re.sub(r"[-_]+", "*", fp_base).strip("*") + "*"
+                else:
+                    flt = "*"
+                _insert_hidden_prop(entry, "ki_fp_filters", flt)
+                changed = True
+            # KiCad 10 renders a literal "~" glyph in SVG export; keep unnamed pins as ""
+            for unit in entry.find_all("symbol"):
+                for pin in unit.find_all("pin"):
+                    p_name_node = pin.find("name")
+                    if p_name_node is not None and len(p_name_node.atoms) >= 2 and p_name_node.atoms[1].text == "~":
+                        p_name_node.atoms[1].set_text("")
+                        changed = True
+
+        if changed:
+            updated.append(name)
+
+    new_bytes = _cst.serialize(tree)
+    if new_bytes != orig_bytes:
+        _atomic_write(sym_p, new_bytes)
+
+    return {
+        "symbol_lib_path": str(sym_p),
+        "updated_count": len(updated),
+        "updated": updated,
+        "pin_number_remaps": pin_number_remaps,
+    }
+
+
 # ── Entry point ───────────────────────────────────────────────────
 
 

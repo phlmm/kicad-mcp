@@ -399,3 +399,137 @@ def test_title_block_text_vars_sheet_style_upgrade_and_crud(tmp_path: Path):
     assert sub.exists()
     upg_sub = schematic.upgrade_schematic(str(sub), force=True, create_backup=False)
     assert upg_sub["after_version"] >= 20260101
+
+
+def test_set_component_property_updates_all_units(tmp_path: Path):
+    project.create_project(str(tmp_path), "multi")
+    sch = tmp_path / "multi.kicad_sch"
+    schematic.place_component("Amplifier_Operational:LM2904", "U1", "OPA2145IDR", 80, 80, schematic_path=str(sch))
+    schematic.place_component("Amplifier_Operational:LM2904", "U2", "OPA2145IDR", 120, 80, schematic_path=str(sch))
+    raw = sch.read_text(encoding="utf-8")
+    raw = raw.replace('(property "Reference" "U2"', '(property "Reference" "U1"')
+    raw = raw.replace('(reference "U2")', '(reference "U1")')
+    # Make the second symbol node unit 2 so KiCad accepts it as one multi-unit part
+    idx = raw.rfind("(unit 1)")
+    if idx != -1:
+        raw = raw[:idx] + "(unit 2)" + raw[idx + len("(unit 1)"):]
+    sch.write_text(raw, encoding="utf-8")
+    msg = schematic.set_component_property("U1", "Value", "OPA2192IDR", schematic_path=str(sch))
+    assert "2 units" in msg
+    schematic.set_component_property("U1", "MPN", "OPA2192IDR", schematic_path=str(sch))
+    comps = schematic.list_schematic_components(str(sch))
+    assert len(comps) == 2
+    assert all(c.value == "OPA2192IDR" for c in comps)
+    after = sch.read_text(encoding="utf-8")
+    assert after.count('"OPA2192IDR"') >= 4
+    assert "OPA2145IDR" not in after
+
+
+def test_run_klc_check_and_ibom_stub_and_kibot(tmp_path: Path):
+    # 1. KLC check against a tiny minimal .kicad_sym library
+    sym_dir = tmp_path / "sym"
+    sym_dir.mkdir()
+    sym_file = sym_dir / "Mini.kicad_sym"
+    sym_file.write_text(
+        '(kicad_symbol_lib (version 20251024) (generator "kicad_symbol_editor")\n'
+        '  (symbol "R_TEST" (pin_names (offset 0)) (in_bom yes) (on_board yes)\n'
+        '    (property "Reference" "R" (at 0 2.54 0) (effects (font (size 1.27 1.27))))\n'
+        '    (property "Value" "R_TEST" (at 0 -2.54 0) (effects (font (size 1.27 1.27))))\n'
+        '    (property "Footprint" "" (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))\n'
+        '    (property "Datasheet" "https://example.com" (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))\n'
+        '    (symbol "R_TEST_1_1"\n'
+        '      (pin passive line (at -5.08 0 0) (length 2.54) (name "1" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))\n'
+        '      (pin passive line (at 5.08 0 180) (length 2.54) (name "2" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27)))))\n'
+        '    )\n'
+        '  )\n'
+        ')\n',
+        encoding="utf-8",
+    )
+    out_json = tmp_path / "klc_out.json"
+    klc = project.run_klc_check(symbol_lib_path=str(sym_file), output_json_path=str(out_json))
+    assert out_json.exists()
+    assert klc["symbol_count"] >= 1
+
+    # 2. export_interactive_bom gracefully handles empty PCB stub
+    from mcp_server_kicad import pcb
+
+    project.create_project(str(tmp_path), "mini")
+    pcb_file = tmp_path / "mini.kicad_pcb"
+    pcb_file.write_text('(kicad_pcb (version 20260306) (generator "pcbnew"))\n', encoding="utf-8")
+    pcb_res = pcb.export_interactive_bom(pcb_path=str(pcb_file), output_dir=str(tmp_path / "ibom"))
+    assert pcb_res["empty_pcb_stub"] is True
+    assert pcb_res["returncode"] == 0
+
+    # 3. run_kibot_preflight invokes KiBot and generates default YAML
+    sch_file = tmp_path / "mini.kicad_sch"
+    kb = project.run_kibot_preflight(str(sch_file), str(tmp_path / "kibot"), run_erc=True, run_drc=False)
+    assert Path(kb["config_yaml"]).exists()
+    assert kb["kibot_bin"].endswith("/kibot")
+
+    # 4. create_pcb creates a valid 6-layer PCB with closed Edge.Cuts outline
+    six_pcb = tmp_path / "six_layer.kicad_pcb"
+    cp = pcb.create_pcb(str(six_pcb), width_mm=80.0, height_mm=50.0, copper_layers=6, overwrite=True)
+    assert cp["copper_layers"] == 6 and cp["edge_cuts_segments"] == 4
+    assert six_pcb.exists()
+
+    # 5. normalize_symbols_klc + sync_schematic_lib_symbols + normalize_footprints_klc
+    from mcp_server_kicad import footprint, symbol
+
+    ns = symbol.normalize_symbols_klc(str(sym_file))
+    assert ns["updated_count"] >= 1
+    assert "ki_fp_filters" in sym_file.read_text(encoding="utf-8")
+
+    fp_dir = tmp_path / "Mini.pretty"
+    fp_dir.mkdir()
+    mod_file = fp_dir / "SMD_TEST.kicad_mod"
+    mod_file.write_text(
+        '(footprint "SMD_TEST"\n'
+        '\t(layer "F.Cu")\n'
+        '\t(property "Reference" "REF**" (at 0 -2 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))\n'
+        '\t(property "Value" "OLD" (at 0 2 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))\n'
+        '\t(fp_line (start -1.005 -1.005) (end 1.005 -1.005) (stroke (width 0.1) (type solid)) (layer "F.SilkS"))\n'
+        '\t(fp_rect (start -1.005 -1.005) (end 1.005 1.005) (stroke (width 0.1) (type solid)) (layer "F.CrtYd"))\n'
+        '\t(pad "1" smd rect (at -0.5 0) (size 0.5 0.5) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+        '\t(pad "2" smd rect (at 0.5 0) (size 0.5 0.5) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+        ')\n',
+        encoding="utf-8",
+    )
+    nf = footprint.normalize_footprints_klc(str(fp_dir))
+    assert nf["updated_count"] == 1
+    mod_txt = mod_file.read_text(encoding="utf-8")
+    assert "${REFERENCE}" in mod_txt
+    assert "roundrect" in mod_txt
+    assert "${KICAD10_3DMODEL_DIR}/Mini.3dshapes/SMD_TEST.step" in mod_txt
+
+    # sync_schematic_lib_symbols replaces both prefixed and bare unprefixed entries
+    sync_sch = tmp_path / "sync.kicad_sch"
+    sync_sch.write_text(
+        '(kicad_sch (version 20260306) (generator "eeschema") (uuid "00000000-0000-0000-0000-000000000001")\n'
+        '  (lib_symbols\n'
+        '    (symbol "PulseSMU:R_TEST" (in_bom yes) (on_board yes))\n'
+        '  )\n'
+        ')\n',
+        encoding="utf-8",
+    )
+    sr = schematic.sync_schematic_lib_symbols(str(sync_sch), str(sym_file), lib_prefix="PulseSMU")
+    assert sr["replaced_count"] == 1
+    assert "ki_fp_filters" in sync_sch.read_text(encoding="utf-8")
+
+    sync_bare = tmp_path / "sync_bare.kicad_sch"
+    sync_bare.write_text(
+        '(kicad_sch (version 20260306) (generator "eeschema") (uuid "00000000-0000-0000-0000-000000000002")\n'
+        '  (lib_symbols\n'
+        '    (symbol "R_TEST" (in_bom yes) (on_board yes))\n'
+        '  )\n'
+        ')\n',
+        encoding="utf-8",
+    )
+    sr_bare = schematic.sync_schematic_lib_symbols(str(sync_bare), str(sym_file), lib_prefix="PulseSMU")
+    assert sr_bare["replaced_count"] == 1
+    assert "ki_fp_filters" in sync_bare.read_text(encoding="utf-8")
+
+    # run_klc_check supports exclude_rules
+    klc_ex = project.run_klc_check(symbol_lib_path=str(sym_file), exclude_rules="S6.2,S5.2,S4.1")
+    assert klc_ex["error_count"] == 0
+
+

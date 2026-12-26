@@ -39,12 +39,12 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
     "symbol": {
         "read_only": ["list_lib_symbols", "get_symbol_info"],
         "additive": ["add_symbol", "import_symbol_pins_csv"],
-        "destructive": ["upgrade_symbol_lib"],
+        "destructive": ["upgrade_symbol_lib", "normalize_symbols_klc"],
         "export": ["export_symbol_svg", "export_symbol_pins_csv"],
     },
     "footprint": {
         "read_only": ["list_lib_footprints", "get_footprint_info"],
-        "destructive": ["upgrade_footprint_lib"],
+        "destructive": ["upgrade_footprint_lib", "normalize_footprints_klc"],
         "export": ["export_footprint_svg"],
     },
     "schematic": {
@@ -119,6 +119,7 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "remove_schematic_table",
             "remove_bus",
             "upgrade_schematic",
+            "sync_schematic_lib_symbols",
         ],
         "export": [
             "run_erc",
@@ -156,6 +157,7 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "set_trace_width",
             "add_thermal_vias",
             "set_net_class",
+            "create_pcb",
         ],
         "destructive": [
             "remove_footprint",
@@ -170,6 +172,7 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "export_gerbers",
             "export_3d",
             "export_positions",
+            "export_interactive_bom",
         ],
     },
     "project": {
@@ -212,7 +215,13 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "duplicate_sheet",
             "flatten_hierarchy",
         ],
-        "export": ["export_hierarchical_netlist", "run_jobset", "export_design_block"],
+        "export": [
+            "export_hierarchical_netlist",
+            "run_jobset",
+            "export_design_block",
+            "run_klc_check",
+            "run_kibot_preflight",
+        ],
     },
     "ipc": {
         "read_only": ["get_kicad_ipc_status"],

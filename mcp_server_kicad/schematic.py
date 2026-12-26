@@ -2319,6 +2319,102 @@ def add_lib_symbol(symbol_lib_path: str, symbol_name: str, schematic_path: str =
     return f"Added '{symbol_name}' to lib_symbols."
 
 
+@mcp.tool(annotations=_DESTRUCTIVE)
+def sync_schematic_lib_symbols(
+    schematic_path: str = SCH_PATH,
+    symbol_lib_path: str = "",
+    lib_prefix: str = "PulseSMU",
+    pin_number_remaps: dict[str, dict[str, str]] | None = None,
+) -> dict:
+    """Sync embedded (lib_symbols ...) definitions in a .kicad_sch from a .kicad_sym library.
+
+    Preserves exact CST formatting and leaves child unit sub-symbol names unprefixed
+    to match KiCad's native embedded lib_symbols format (prevents lib_symbol_mismatch).
+    Optionally remaps placed instance pin numbers when a library power symbol's pin
+    number changed (e.g. "" -> "1").
+
+    Args:
+        schematic_path: Path to .kicad_sch file
+        symbol_lib_path: Path to .kicad_sym library file
+        lib_prefix: Library nickname prefix used in lib_id (default "PulseSMU")
+        pin_number_remaps: Optional dict {sym_name: {old_pin_num: new_pin_num}}
+    """
+    if not symbol_lib_path:
+        raise ToolError("symbol_lib_path is required.")
+    lib_p = _require_kicad_path(symbol_lib_path, "symbol library")
+    lib_tree = _cst.parse(Path(lib_p).read_bytes())
+    lib_root = lib_tree.lists[0] if lib_tree.lists else None
+    if lib_root is None or lib_root.head != "kicad_symbol_lib":
+        raise ToolError(f"{lib_p} is not a valid .kicad_sym library.")
+
+    lib_map = {
+        s.atoms[1].text: s
+        for s in lib_root.find_all("symbol")
+        if len(s.atoms) >= 2
+    }
+
+    orig_bytes = _read_kicad_bytes(schematic_path, "schematic")
+    sch_tree = _cst.parse(orig_bytes)
+    sch_root = sch_tree.lists[0] if sch_tree.lists else None
+    if sch_root is None or sch_root.head != "kicad_sch":
+        raise ToolError(f"{schematic_path} is not a valid .kicad_sch file.")
+
+    lib_syms = sch_root.find("lib_symbols")
+    replaced: list[str] = []
+    if lib_syms is not None:
+        prefix = f"{lib_prefix}:"
+        for idx, child in enumerate(list(lib_syms.children or ())):
+            if child.kind != "list" or child.head != "symbol" or len(child.atoms) < 2:
+                continue
+            full_name = child.atoms[1].text
+            if full_name.startswith(prefix):
+                short_name = full_name[len(prefix):]
+            elif ":" not in full_name and full_name in lib_map:
+                short_name = full_name
+            else:
+                continue
+            src_sym = lib_map.get(short_name)
+            if src_sym is None:
+                continue
+            clone = src_sym.copy()
+            clone.atoms[1].set_text(full_name)
+            clone.sep = child.sep
+            # Replace in lib_symbols.children only if serialized bytes differ
+            if _cst.serialize(clone) != _cst.serialize(child):
+                pos = lib_syms.children.index(child)
+                lib_syms.children[pos] = clone
+                replaced.append(full_name)
+
+    remapped_instances = 0
+    if pin_number_remaps:
+        for sym in sch_root.find_all("symbol"):
+            lib_id_n = sym.find("lib_id")
+            if lib_id_n is None or len(lib_id_n.atoms) < 2:
+                continue
+            full_id = lib_id_n.atoms[1].text
+            if not full_id.startswith(f"{lib_prefix}:"):
+                continue
+            short_name = full_id[len(lib_prefix) + 1:]
+            rmap = pin_number_remaps.get(short_name)
+            if not rmap:
+                continue
+            for pnode in sym.find_all("pin"):
+                if len(pnode.atoms) >= 2 and pnode.atoms[1].text in rmap:
+                    pnode.atoms[1].set_text(rmap[pnode.atoms[1].text])
+                    remapped_instances += 1
+
+    new_bytes = _cst.serialize(sch_tree)
+    if new_bytes != orig_bytes:
+        _atomic_write(schematic_path, new_bytes)
+
+    return {
+        "schematic_path": schematic_path,
+        "replaced_count": len(replaced),
+        "replaced": replaced,
+        "remapped_pin_instances": remapped_instances,
+    }
+
+
 @mcp.tool(annotations=_ADDITIVE)
 def move_component(
     reference: str,
@@ -2580,54 +2676,60 @@ def set_component_property(
         schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
     """
     tree, root, *_ = _open_sch_cst(schematic_path)
-    sym = _find_sym_cst(root, reference)
-    if sym is None:
+    syms = _find_syms_cst(root, reference)
+    if not syms:
         raise ToolError(f"Component {reference} not found." + _SEE_PLACED)
-    props = sym.find_all("property")
-    prop = next((p for p in props if p.atoms[1].text == key), None)
-    if prop is not None:
-        prop.atoms[2].set_text(value)
-        created = ""
-    else:
-        # Create new property (hidden, at component center)
-        ids = []
-        for p in props:
-            id_node = p.find("id")
-            if id_node is not None:
-                ids.append(int(id_node.atoms[1].text))
-        node = _PROP_TPL.copy()
-        node.atoms[1].set_text(key)
-        node.atoms[2].set_text(value)
-        node.find("id").atoms[1].set_text(str(max(ids, default=-1) + 1))
-        cx, cy = _node_xy(sym)
-        _fill_at(node, cx, cy, iu=SCH_IU_PER_MM)
-        if props:
-            sym.insert_after(props[-1], node)
+    created = ""
+    any_created = False
+    for sym in syms:
+        props = sym.find_all("property")
+        prop = next((p for p in props if p.atoms[1].text == key), None)
+        if prop is not None:
+            prop.atoms[2].set_text(value)
         else:
-            sym.append_child(node, b"\n\t")
+            # Create new property (hidden, at component center)
+            ids = []
+            for p in props:
+                id_node = p.find("id")
+                if id_node is not None:
+                    ids.append(int(id_node.atoms[1].text))
+            node = _PROP_TPL.copy()
+            node.atoms[1].set_text(key)
+            node.atoms[2].set_text(value)
+            node.find("id").atoms[1].set_text(str(max(ids, default=-1) + 1))
+            cx, cy = _node_xy(sym)
+            _fill_at(node, cx, cy, iu=SCH_IU_PER_MM)
+            if props:
+                sym.insert_after(props[-1], node)
+            else:
+                sym.append_child(node, b"\n\t")
+            any_created = True
+        if key == "Reference":
+            instances = sym.find("instances")
+            if instances is not None:
+                for project in instances.find_all("project"):
+                    for path_node in project.find_all("path"):
+                        ref_node = path_node.find("reference")
+                        if ref_node is not None:
+                            ref_node.atoms[1].set_text(value)
+    if any_created:
         created = " (new property)"
-    if key == "Reference":
-        instances = sym.find("instances")
-        if instances is not None:
-            for project in instances.find_all("project"):
-                for path_node in project.find_all("path"):
-                    ref_node = path_node.find("reference")
-                    if ref_node is not None:
-                        ref_node.atoms[1].set_text(value)
     _atomic_write(schematic_path, _cst.serialize(tree))
     if key in ("Reference", "Value", "Footprint"):
-        ref = _sym_property_cst(sym, "Reference") or "?"
-        val = _sym_property_cst(sym, "Value") or ""
-        fp_val = _sym_property_cst(sym, "Footprint") or ""
-        _upsert_root_symbol_instance(
-            schematic_path,
-            "",
-            _node_uuid(sym),
-            ref,
-            value=val,
-            footprint=fp_val,
-        )
-    return f"Set {reference}.{key} = {value}{created}"
+        for sym in syms:
+            ref = _sym_property_cst(sym, "Reference") or "?"
+            val = _sym_property_cst(sym, "Value") or ""
+            fp_val = _sym_property_cst(sym, "Footprint") or ""
+            _upsert_root_symbol_instance(
+                schematic_path,
+                "",
+                _node_uuid(sym),
+                ref,
+                value=val,
+                footprint=fp_val,
+            )
+    unit_note = f" ({len(syms)} units)" if len(syms) > 1 else ""
+    return f"Set {reference}.{key} = {value}{created}{unit_note}"
 
 
 @mcp.tool(annotations=_ADDITIVE)

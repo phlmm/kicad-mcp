@@ -3914,6 +3914,357 @@ def list_project_text_variables(project_path: str) -> dict:
     return {"project_path": str(pro_file), "text_variables": pro_data.get("text_variables") or {}}
 
 
+@mcp.tool(annotations=_EXPORT)
+def run_klc_check(
+    symbol_lib_path: str = "",
+    footprint_dir: str = "",
+    output_json_path: str = "",
+    component: str = "",
+    exclude_rules: str = "",
+    exclude_dual_anchor_f6_2: bool = False,
+) -> dict:
+    """Run official KiCad Library Convention (KLC) checks via kicad-library-utils.
+
+    Runs check_symbol.py on symbol_lib_path (when given) and check_footprint.py
+    on *.kicad_mod inside footprint_dir (when given), parsing JUnit XML output
+    into a structured JSON summary.
+
+    Args:
+        symbol_lib_path: Optional path to .kicad_sym file
+        footprint_dir: Optional path to .pretty footprint directory
+        output_json_path: Optional destination JSON report path
+        component: Optional single symbol name filter for check_symbol.py
+        exclude_rules: Optional comma-separated KLC rule IDs excluded from project error_count
+        exclude_dual_anchor_f6_2: Exclude F6.2 only on dual-package footprints (Dual_/R_Dual_/R_Shunt_Dual_)
+    """
+    import subprocess
+    import sys
+    import xml.etree.ElementTree as ET
+
+    if not symbol_lib_path and not footprint_dir:
+        raise ToolError("Provide at least one of symbol_lib_path or footprint_dir.")
+
+    klc_dir = Path("/home/filipm/.local/share/kicad-library-utils/klc-check")
+    check_sym = klc_dir / "check_symbol.py"
+    check_fp = klc_dir / "check_footprint.py"
+    if symbol_lib_path and not check_sym.is_file():
+        raise ToolError(f"KLC check_symbol.py not found at {check_sym}")
+    if footprint_dir and not check_fp.is_file():
+        raise ToolError(f"KLC check_footprint.py not found at {check_fp}")
+
+    def _parse_junit(junit_path: Path) -> tuple[int, int, int, Counter, list[dict]]:
+        if not junit_path.exists():
+            return 0, 0, 0, Counter(), []
+        root = ET.parse(junit_path).getroot()
+        total_cases = 0
+        errs = 0
+        warns = 0
+        rule_hist: Counter = Counter()
+        items: list[dict] = []
+        for tc in root.iter("testcase"):
+            total_cases += 1
+            cname = tc.attrib.get("classname", "")
+            name = tc.attrib.get("name", "")
+            for child in list(tc):
+                tag = child.tag.lower()
+                if tag not in ("failure", "error"):
+                    continue
+                msg = (child.attrib.get("message") or child.text or "").strip()
+                m_rule = re.search(r"\b([SF][0-9]+\.[0-9]+|EC[0-9]+)\b", f"{name} {msg}")
+                rid = m_rule.group(1) if m_rule else "KLC"
+                rule_hist[rid] += 1
+                is_warn = "warning" in (child.attrib.get("type", "").lower() + " " + msg.lower()[:40])
+                if is_warn:
+                    warns += 1
+                else:
+                    errs += 1
+                items.append(
+                    {
+                        "item": cname or name,
+                        "test": name,
+                        "rule": rid,
+                        "severity": "warning" if is_warn else "error",
+                        "message": msg[:320],
+                    }
+                )
+        return total_cases, errs, warns, rule_hist, items
+
+    def _parse_stdout_rules(text: str) -> tuple[int, int, Counter, list[dict]]:
+        errs = 0
+        warns = 0
+        rule_hist: Counter = Counter()
+        items: list[dict] = []
+        cur_item = ""
+        for raw in text.splitlines():
+            ln = raw.strip()
+            m_hdr = re.match(r"^Checking (?:symbol|footprint)\s+'?([^':]+)'?", ln)
+            if m_hdr:
+                cur_item = m_hdr.group(1)
+                continue
+            m_v = re.match(r"^Violating\s+([A-Z]+[0-9]+(?:\.[0-9]+)?)\s*(?:-\s*(.+))?$", ln)
+            if m_v:
+                rid = m_v.group(1)
+                rule_hist[rid] += 1
+                msg = (m_v.group(2) or ln).strip()
+                items.append(
+                    {"item": cur_item, "test": rid, "rule": rid, "severity": "error", "message": msg[:320]}
+                )
+                errs += 1
+                continue
+            if ln.startswith(("WARNING:", "Warning:")):
+                warns += 1
+                m_r = re.search(r"\b([SF][0-9]+\.[0-9]+|EC[0-9]+)\b", ln)
+                rid = m_r.group(1) if m_r else "WARN"
+                rule_hist[rid] += 1
+                items.append(
+                    {"item": cur_item, "test": rid, "rule": rid, "severity": "warning", "message": ln[:320]}
+                )
+        return errs, warns, rule_hist, items
+
+    result: dict[str, Any] = {
+        "symbol_count": 0,
+        "footprint_count": 0,
+        "symbol_errors": 0,
+        "symbol_warnings": 0,
+        "footprint_errors": 0,
+        "footprint_warnings": 0,
+        "error_count": 0,
+        "warning_count": 0,
+        "rule_histogram": {},
+        "symbols": {"returncode": None, "violations": []},
+        "footprints": {"returncode": None, "violations": []},
+    }
+    combined_hist: Counter = Counter()
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        if symbol_lib_path:
+            sym_p = _require_kicad_path(symbol_lib_path, "symbol_lib")
+            sym_log = tmp / "sym_klc.json"
+            sym_junit = tmp / "sym_klc.xml"
+            cmd = [sys.executable, str(check_sym), "--nocolor", "-v", "-l", str(sym_log), "--junit", str(sym_junit)]
+            if component:
+                cmd += ["-c", component]
+            cmd.append(str(sym_p))
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            s_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            s_errs = s_warns = s_cnt = 0
+            s_items: list[dict] = []
+            s_hist: Counter = Counter()
+            if sym_log.exists():
+                try:
+                    lj = json.loads(sym_log.read_text(encoding="utf-8"))
+                    s_cnt = len(lj) if isinstance(lj, dict) else 0
+                except Exception:
+                    pass
+            if sym_junit.exists():
+                jc, je, jw, jh, ji = _parse_junit(sym_junit)
+                if s_cnt == 0:
+                    s_cnt = jc
+                s_errs, s_warns, s_hist, s_items = je, jw, jh, ji
+            if not s_items:
+                pe, pw, ph, pi = _parse_stdout_rules(s_out)
+                s_errs, s_warns, s_hist, s_items = pe, pw, ph, pi
+            if s_cnt == 0:
+                s_cnt = len(re.findall(r"^Checking symbol\s+", s_out, re.M))
+            combined_hist.update(s_hist)
+            result["symbol_count"] = s_cnt
+            result["symbol_errors"] = s_errs
+            result["symbol_warnings"] = s_warns
+            result["symbols"] = {
+                "path": str(sym_p),
+                "returncode": proc.returncode,
+                "stdout_tail": s_out[-1200:],
+                "rule_histogram": dict(s_hist.most_common()),
+                "violations": s_items,
+            }
+
+        if footprint_dir:
+            fp_d = Path(footprint_dir)
+            if not fp_d.is_dir():
+                raise ToolError(f"Footprint directory not found: {fp_d}")
+            mods = sorted(fp_d.glob("*.kicad_mod"))
+            if not mods:
+                raise ToolError(f"No .kicad_mod files found in {fp_d}")
+            fp_junit = tmp / "fp_klc.xml"
+            cmd = [
+                sys.executable,
+                str(check_fp),
+                "--nocolor",
+                "-v",
+                "--junit",
+                str(fp_junit),
+                *[str(m) for m in mods],
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            f_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            f_errs = f_warns = 0
+            f_items: list[dict] = []
+            f_hist: Counter = Counter()
+            if fp_junit.exists():
+                _jc, je, jw, jh, ji = _parse_junit(fp_junit)
+                f_errs, f_warns, f_hist, f_items = je, jw, jh, ji
+            if not f_items:
+                pe, pw, ph, pi = _parse_stdout_rules(f_out)
+                f_errs, f_warns, f_hist, f_items = pe, pw, ph, pi
+            combined_hist.update(f_hist)
+            result["footprint_count"] = len(mods)
+            result["footprint_errors"] = f_errs
+            result["footprint_warnings"] = f_warns
+            result["footprints"] = {
+                "path": str(fp_d),
+                "returncode": proc.returncode,
+                "stdout_tail": f_out[-1200:],
+                "rule_histogram": dict(f_hist.most_common()),
+                "violations": f_items,
+            }
+
+    raw_err = result["symbol_errors"] + result["footprint_errors"]
+    raw_warn = result["symbol_warnings"] + result["footprint_warnings"]
+    result["raw_error_count"] = raw_err
+    result["raw_warning_count"] = raw_warn
+    result["raw_rule_histogram"] = dict(combined_hist.most_common())
+
+    excl = {r.strip() for r in exclude_rules.split(",") if r.strip()}
+    dual_prefixes = ("Dual_", "R_Dual_", "R_Shunt_Dual_")
+
+    def _is_excluded(v: dict) -> bool:
+        rid = v.get("rule", "")
+        if rid in excl:
+            return True
+        if exclude_dual_anchor_f6_2 and rid == "F6.2":
+            test_name = str(v.get("test", ""))
+            if any(test_name.startswith(p) for p in dual_prefixes):
+                return True
+        return False
+
+    if excl or exclude_dual_anchor_f6_2:
+        filt_sym = [v for v in result["symbols"].get("violations", []) if not _is_excluded(v)]
+        filt_fp = [v for v in result["footprints"].get("violations", []) if not _is_excluded(v)]
+        filt_all = filt_sym + filt_fp
+        filt_hist = Counter(v.get("rule", "KLC") for v in filt_all)
+        result["exclude_rules"] = sorted(excl)
+        result["exclude_dual_anchor_f6_2"] = exclude_dual_anchor_f6_2
+        result["symbol_errors"] = sum(1 for v in filt_sym if v.get("severity") == "error")
+        result["symbol_warnings"] = sum(1 for v in filt_sym if v.get("severity") == "warning")
+        result["footprint_errors"] = sum(1 for v in filt_fp if v.get("severity") == "error")
+        result["footprint_warnings"] = sum(1 for v in filt_fp if v.get("severity") == "warning")
+        result["error_count"] = result["symbol_errors"] + result["footprint_errors"]
+        result["warning_count"] = result["symbol_warnings"] + result["footprint_warnings"]
+        result["rule_histogram"] = dict(filt_hist.most_common())
+        result["remaining_errors"] = [v for v in filt_all if v.get("severity") == "error"][:50]
+    else:
+        result["error_count"] = raw_err
+        result["warning_count"] = raw_warn
+        result["rule_histogram"] = dict(combined_hist.most_common())
+
+    if output_json_path:
+        out_p = Path(output_json_path)
+        _ensure_dir(out_p.parent, "output directory")
+        _atomic_write(out_p, (json.dumps(result, indent=2) + "\n").encode("utf-8"))
+        result["output_json_path"] = str(out_p)
+    return result
+
+
+@mcp.tool(annotations=_EXPORT)
+def run_kibot_preflight(
+    project_or_schematic_path: str,
+    output_dir: str,
+    config_yaml_path: str = "",
+    run_erc: bool = True,
+    run_drc: bool = False,
+) -> dict:
+    """Run external KiBot (AGPL-3.0) preflight & outputs headlessly in its isolated venv.
+
+    Args:
+        project_or_schematic_path: Path to .kicad_pro or root .kicad_sch file
+        output_dir: Output directory for KiBot reports/exports
+        config_yaml_path: Optional custom KiBot YAML config path
+        run_erc: Enable KiBot ERC preflight when generating default YAML (default True)
+        run_drc: Enable KiBot DRC preflight when generating default YAML (default False)
+    """
+    import subprocess
+
+    kibot_bin = Path("/home/filipm/.local/share/kibot-venv/bin/kibot")
+    if not kibot_bin.is_file():
+        raise ToolError(f"KiBot executable not found at {kibot_bin}")
+
+    src = Path(project_or_schematic_path).resolve()
+    if not src.exists():
+        raise ToolError(f"Path not found: {src}")
+    if src.suffix == ".kicad_pro":
+        sch_p = src.with_suffix(".kicad_sch")
+        pcb_p = src.with_suffix(".kicad_pcb")
+    elif src.suffix == ".kicad_sch":
+        sch_p = src
+        pcb_p = src.with_suffix(".kicad_pcb")
+    else:
+        raise ToolError("project_or_schematic_path must end with .kicad_pro or .kicad_sch")
+    if not sch_p.exists():
+        raise ToolError(f"Schematic not found: {sch_p}")
+
+    out_d = Path(output_dir).resolve()
+    _ensure_dir(out_d, "output directory")
+
+    if config_yaml_path:
+        cfg_p = Path(config_yaml_path).resolve()
+        if not cfg_p.is_file():
+            raise ToolError(f"KiBot config not found: {cfg_p}")
+    else:
+        cfg_p = out_d / "_generated.kibot.yaml"
+        erc_val = "true" if run_erc else "false"
+        drc_val = "true" if (run_drc and pcb_p.exists()) else "false"
+        yaml_txt = (
+            "kibot:\n"
+            "  version: 1\n"
+            "preflight:\n"
+            f"  erc: {erc_val}\n"
+            f"  drc: {drc_val}\n"
+            "outputs:\n"
+            "  - name: bom_csv\n"
+            "    type: bom\n"
+            "    options:\n"
+            "      format: CSV\n"
+            "      output: '%f_kibot_bom.%x'\n"
+            "  - name: schematic_pdf\n"
+            "    type: pdf_sch_print\n"
+            "    options:\n"
+            "      output: '%f_kibot_sch.%x'\n"
+        )
+        _atomic_write(cfg_p, yaml_txt.encode("utf-8"))
+
+    cmd = [str(kibot_bin), "-c", str(cfg_p), "-d", str(out_d), "-e", str(sch_p)]
+    if pcb_p.exists():
+        cmd += ["-b", str(pcb_p)]
+    env = dict(os.environ)
+    env["NO_COLOR"] = "1"
+    kicad_share = Path("/usr/share/kicad")
+    if kicad_share.is_dir():
+        dir_map = {
+            "SYMBOL_DIR": kicad_share / "symbols",
+            "FOOTPRINT_DIR": kicad_share / "footprints",
+            "TEMPLATE_DIR": kicad_share / "template",
+            "3DMODEL_DIR": kicad_share / "3dmodels",
+        }
+        for prefix in ("KICAD", "KICAD6", "KICAD7", "KICAD8", "KICAD9", "KICAD10"):
+            for suffix, path in dir_map.items():
+                if path.is_dir():
+                    env.setdefault(f"{prefix}_{suffix}", str(path))
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=240)
+    generated = sorted(p.name for p in out_d.iterdir() if p.is_file() and p.name != cfg_p.name)
+    return {
+        "kibot_bin": str(kibot_bin),
+        "config_yaml": str(cfg_p),
+        "schematic_path": str(sch_p),
+        "pcb_path": str(pcb_p) if pcb_p.exists() else "",
+        "output_dir": str(out_d),
+        "returncode": proc.returncode,
+        "generated_files": generated,
+        "stdout_tail": (proc.stdout or "")[-2000:],
+        "stderr_tail": (proc.stderr or "")[-2000:],
+    }
+
+
 # ── Entry point ───────────────────────────────────────────────────
 
 

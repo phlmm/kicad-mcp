@@ -46,9 +46,13 @@ This cloned fork of `mcp-server-kicad` (`GPL-3.0-or-later`, preserving `LICENSE`
 - `export_schematic`: extended with `variant`, `theme`, `black_and_white`, `draw_hop_over`, `no_background_color`, `pages`, `define_vars`.
 - `export_bom`: extended with `variant`, `fields`, `labels`, `group_by`, `exclude_dnp`, `preset`.
 
-### 6. KiCad 10 Symbol Features, Design Blocks, `.kicad_dru` & `.kicad_jobset` (`symbol.py`, `project.py`)
+### 6. KiCad 10 Symbol/Footprint Hygiene, PCB Creation, Design Blocks, `.kicad_dru`, `.kicad_jobset` & Checkers (`symbol.py`, `footprint.py`, `pcb.py`, `schematic.py`, `project.py`)
 - `add_symbol`: extended with `is_local_power`, `hide_pin_names`, `hide_pin_numbers`, `duplicate_pin_numbers_are_jumpers`, `jumper_pin_groups`, and per-pin `alternates`.
 - `export_symbol_pins_csv` / `import_symbol_pins_csv`.
+- `normalize_footprints_klc`: CST-preserving KLC normalization (`F5.1`..`F9.3`) with `skip_anchor_recenter` and zero `.bak` files.
+- `normalize_symbols_klc` / `sync_schematic_lib_symbols`: CST-preserving symbol KLC normalization (preserves all pin coordinates) and embedded schematic `(lib_symbols ...)` sync (supports both `Lib:Name` and bare unprefixed `Name` entries).
+- `create_pcb`: generate valid 2/4/6-layer `.kicad_pcb` files with closed `Edge.Cuts` outlines and zero `.bak` files.
+- `run_klc_check` (supports `exclude_rules` and `exclude_dual_anchor_f6_2`), `run_kibot_preflight` (auto-populates `KICAD*`/`KICAD10_*` env dirs), and `export_interactive_bom` (handles empty PCB stubs cleanly).
 - `export_design_block` / `place_design_block`: reusable sub-circuit stamps with `design_block.json` and optional native `(group ...)` wrapping.
 - `add_custom_drc_rule` / `list_custom_drc_rules`: `.kicad_dru` `(version 1)` authoring.
 - `create_jobset`: `.kicad_jobset` JSON authoring verified with `run_jobset`.
