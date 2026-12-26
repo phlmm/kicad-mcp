@@ -2658,6 +2658,7 @@ def set_component_property(
     key: str,
     value: str,
     schematic_path: str = SCH_PATH,
+    delete_if_empty: bool = False,
 ) -> str:
     """Set any property on a placed component, or rename it. Creates the
     property if it is missing.
@@ -2674,11 +2675,24 @@ def set_component_property(
         key: Property name (e.g. "MPN", "Tolerance", "Value")
         value: Property value
         schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+        delete_if_empty: When True and value == "" for a custom property (not Reference,
+            Value, Footprint, Datasheet), remove the property node from every placed unit.
     """
     tree, root, *_ = _open_sch_cst(schematic_path)
     syms = _find_syms_cst(root, reference)
     if not syms:
         raise ToolError(f"Component {reference} not found." + _SEE_PLACED)
+    if delete_if_empty and value == "" and key not in ("Reference", "Value", "Footprint", "Datasheet"):
+        removed = 0
+        for sym in syms:
+            for p in list(sym.find_all("property")):
+                if p.atoms[1].text == key:
+                    sym.remove_child(p)
+                    removed += 1
+        if removed:
+            _atomic_write(schematic_path, _cst.serialize(tree))
+        unit_note = f" ({len(syms)} units)" if len(syms) > 1 else ""
+        return f"Removed {removed} '{key}' property node(s) from {reference}{unit_note}"
     created = ""
     any_created = False
     for sym in syms:
@@ -4219,14 +4233,23 @@ def repair_schematic_instances(
 
     si = root.find("symbol_instances")
     if si is not None:
-        seen_si: set[str] = set()
-        for entry in list(si.find_all("path")):
-            ep = entry.atoms[1].text if len(entry.atoms) > 1 else ""
-            if ep in seen_si:
-                si.remove_child(entry)
-                duplicate_paths_removed += 1
-            else:
-                seen_si.add(ep)
+        ver_node = root.find("version")
+        try:
+            sch_ver = int(ver_node.atoms[1].text) if ver_node is not None and len(ver_node.atoms) > 1 else 0
+        except (ValueError, IndexError):
+            sch_ver = 0
+        if sch_ver >= 20250114:
+            duplicate_paths_removed += max(1, len(si.find_all("path")))
+            root.remove_child(si)
+        else:
+            seen_si: set[str] = set()
+            for entry in list(si.find_all("path")):
+                ep = entry.atoms[1].text if len(entry.atoms) > 1 else ""
+                if ep in seen_si:
+                    si.remove_child(entry)
+                    duplicate_paths_removed += 1
+                else:
+                    seen_si.add(ep)
 
     if duplicate_paths_removed > 0:
         _atomic_write(schematic_path, _cst.serialize(tree))

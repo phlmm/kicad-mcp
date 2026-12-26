@@ -559,3 +559,102 @@ def test_run_klc_check_and_ibom_stub_and_kibot(tmp_path: Path):
     assert klc_ex["error_count"] == 0
 
 
+def test_edit_footprint_pads_and_export_3d_overlay(tmp_path: Path):
+    from mcp_server_kicad import footprint, pcb
+
+    fp_dir = tmp_path / "Custom.pretty"
+    fp_dir.mkdir()
+    mod = fp_dir / "PAIR_TEST.kicad_mod"
+    mod.write_text(
+        '(footprint "PAIR_TEST"\n'
+        '\t(layer "F.Cu")\n'
+        '\t(fp_circle (center -1.0 -2.0) (end -0.8 -2.0) (stroke (width 0.12) (type solid)) (layer "F.SilkS"))\n'
+        '\t(pad "1" smd roundrect (at -1.0 -2.4) (size 0.4 1.2) (layers "F.Cu" "F.Mask" "F.Paste") (roundrect_rratio 0.25))\n'
+        '\t(pad "2" smd roundrect (at -1.0 2.4) (size 0.4 1.2) (layers "F.Cu" "F.Mask" "F.Paste") (roundrect_rratio 0.25))\n'
+        '\t(pad "B1" thru_hole circle (at 2.0 -2.54) (size 0.7 0.7) (drill 0.35) (layers "*.Cu" "*.Mask"))\n'
+        '\t(pad "B1" thru_hole circle (at 2.8 -2.54) (size 0.7 0.7) (drill 0.4) (layers "*.Cu" "*.Mask"))\n'
+        ')\n',
+        encoding="utf-8",
+    )
+    res = footprint.edit_footprint_pads(
+        str(mod),
+        mirror_pads_y=True,
+        remove_pads_at=[{"number": "B1", "x": 2.0, "y": -2.54}],
+        resize_pads=[{"numbers": ["B1"], "pad_type": "thru_hole", "size_x": 0.65, "size_y": 0.65, "drill": 0.35}],
+        set_pads=[{"number": "2", "x": -1.0, "y": -2.95, "size_x": 0.2, "size_y": 0.8}],
+    )
+    assert res["removed_count"] == 1
+    assert res["mirrored_count"] == 3
+    assert res["resized_count"] == 1
+    assert res["updated_pads_count"] == 1
+    assert res["remaining_pads"] == 3
+    info = footprint.get_footprint_info(str(mod))
+    assert "Pad 1: smd roundrect @ (-1, 2.4)" in info
+    assert "Pad 2: smd roundrect @ (-1, -2.95) size=(0.2, 0.8)" in info
+    assert "Pad B1: thru_hole circle @ (2.8, 2.54) size=(0.65, 0.65)" in info
+
+    # Verify export_3d local *.3dshapes discovery and STEP export
+    shapes_dir = tmp_path / "libs" / "Custom.3dshapes"
+    shapes_dir.mkdir(parents=True)
+    board_dir = tmp_path / "board"
+    board_dir.mkdir()
+    bpcb = board_dir / "ovl.kicad_pcb"
+    pcb.create_pcb(str(bpcb), width_mm=20.0, height_mm=20.0, copper_layers=2, overwrite=True)
+    assert shapes_dir in pcb._collect_local_3dshapes(str(bpcb))
+    step_res = pcb.export_3d(format="step", pcb_path=str(bpcb), output_dir=str(board_dir))
+    assert step_res.format == "step" and step_res.size_bytes > 0
+
+
+def test_delete_custom_dnp_property_unshadows_variant_bom(tmp_path: Path):
+    import csv
+
+    project.create_project(str(tmp_path), "dnpvar")
+    pro = tmp_path / "dnpvar.kicad_pro"
+    sch = tmp_path / "dnpvar.kicad_sch"
+    project.manage_design_variants(action="add", name="FOSS", project_path=str(pro))
+    project.manage_design_variants(action="add", name="PRO", project_path=str(pro))
+
+    schematic.place_component("Device:R", "R1", "10k", 80, 80, schematic_path=str(sch), project_path=str(pro))
+    schematic.set_component_property("R1", "DNP", "1", schematic_path=str(sch))
+    # Note: In KiCad 10.0.8, passing in_bom inside (variant ...) triggers an upstream
+    # kicad-cli BOM export bug; keep base (in_bom yes) and control DNP via dnp=True/False.
+    schematic.set_component_variant("R1", "FOSS", dnp=True, schematic_path=str(sch))
+    schematic.set_component_variant("R1", "PRO", dnp=False, schematic_path=str(sch))
+
+    # Delete custom DNP property so KiCad native ${DNP} resolves per-variant
+    msg = schematic.set_component_property("R1", "DNP", "", schematic_path=str(sch), delete_if_empty=True)
+    assert "Removed 1 'DNP'" in msg
+    assert '(property "DNP"' not in sch.read_text(encoding="utf-8")
+
+    # Verify protected standard property is NOT removed
+    schematic.set_component_property("R1", "Value", "", schematic_path=str(sch), delete_if_empty=True)
+    assert '(property "Value"' in sch.read_text(encoding="utf-8")
+    schematic.set_component_property("R1", "Value", "10k", schematic_path=str(sch))
+
+    out_dir = tmp_path / "bom"
+    bom_pro = schematic.export_bom(
+        schematic_path=str(sch),
+        output_dir=str(out_dir),
+        variant="PRO",
+        fields="Reference,Value,${DNP}",
+        labels="Refs,Value,DNP",
+    )
+    with Path(bom_pro.path).open(encoding="utf-8") as f:
+        rows_pro = list(csv.DictReader(f))
+    assert len(rows_pro) == 1 and rows_pro[0]["DNP"] == ""
+
+    bom_foss = schematic.export_bom(
+        schematic_path=str(sch),
+        output_dir=str(out_dir),
+        variant="FOSS",
+        fields="Reference,Value,${DNP}",
+        labels="Refs,Value,DNP",
+        exclude_dnp=True,
+    )
+    with Path(bom_foss.path).open(encoding="utf-8") as f:
+        rows_foss = list(csv.DictReader(f))
+    assert len(rows_foss) == 0
+
+
+
+

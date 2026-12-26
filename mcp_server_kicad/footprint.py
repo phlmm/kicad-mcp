@@ -662,6 +662,131 @@ def normalize_footprints_klc(
     }
 
 
+@mcp.tool(annotations=_DESTRUCTIVE)
+def edit_footprint_pads(
+    footprint_path: str,
+    mirror_pads_y: bool = False,
+    remove_pads_at: list[dict] | None = None,
+    resize_pads: list[dict] | None = None,
+    set_pads: list[dict] | None = None,
+) -> dict:
+    """Edit pads inside a .kicad_mod file via lossless CST without creating .bak files.
+
+    Args:
+        footprint_path: Path to .kicad_mod file
+        mirror_pads_y: Negate Y coordinate of every pad (and Pin-1 fp_circle marker)
+        remove_pads_at: List of {"number": str, "x": float, "y": float, "tol": float}
+        resize_pads: List of {"numbers": [str], "pad_type": str, "size_x": float, "size_y": float, "drill": float|None}
+        set_pads: List of {"number": str, "x": float, "y": float, "size_x": float, "size_y": float}
+    """
+    fp_p = Path(footprint_path).resolve()
+    orig_bytes = _read_kicad_bytes(str(fp_p), "footprint")
+    tree = _cst.parse(orig_bytes)
+    fp = tree.lists[0] if tree.lists else None
+    if fp is None or fp.head != "footprint":
+        raise ToolError(f"{footprint_path} is not a KiCad footprint.")
+
+    removed_count = 0
+    mirrored_count = 0
+    resized_count = 0
+    updated_pads_count = 0
+
+    for spec in remove_pads_at or []:
+        target_num = str(spec["number"])
+        tx = float(spec["x"])
+        ty = float(spec["y"])
+        tol = float(spec.get("tol", 0.02))
+        for pad in list(fp.find_all("pad")):
+            if len(pad.atoms) < 2 or pad.atoms[1].text != target_num:
+                continue
+            at = pad.find("at")
+            if at is None or len(at.atoms) < 3:
+                continue
+            px, py = float(at.atoms[1].text), float(at.atoms[2].text)
+            if abs(px - tx) <= tol and abs(py - ty) <= tol:
+                fp.remove_child(pad)
+                removed_count += 1
+
+    if mirror_pads_y:
+        for pad in fp.find_all("pad"):
+            at = pad.find("at")
+            if at is not None and len(at.atoms) >= 3:
+                py = float(at.atoms[2].text)
+                at.atoms[2].set_text(_fmt_mm(-py))
+                mirrored_count += 1
+        for circ in fp.find_all("fp_circle"):
+            lyr_n = circ.find("layer")
+            if lyr_n is None or len(lyr_n.atoms) < 2:
+                continue
+            if lyr_n.atoms[1].text not in ("F.SilkS", "B.SilkS", "F.Fab"):
+                continue
+            for key in ("center", "end"):
+                pt = circ.find(key)
+                if pt is not None and len(pt.atoms) >= 3:
+                    pt.atoms[2].set_text(_fmt_mm(-float(pt.atoms[2].text)))
+
+    for spec in resize_pads or []:
+        target_nums = {str(n) for n in spec.get("numbers", [])}
+        pad_type = str(spec.get("pad_type", ""))
+        sx = _fmt_mm(float(spec["size_x"]))
+        sy = _fmt_mm(float(spec["size_y"]))
+        drill_val = spec.get("drill")
+        for pad in fp.find_all("pad"):
+            if len(pad.atoms) < 3 or pad.atoms[1].text not in target_nums:
+                continue
+            if pad_type and pad.atoms[2].text != pad_type:
+                continue
+            sz = pad.find("size")
+            if sz is not None and len(sz.atoms) >= 3:
+                sz.atoms[1].set_text(sx)
+                sz.atoms[2].set_text(sy)
+            if drill_val is not None:
+                d_str = _fmt_mm(float(drill_val))
+                dr = pad.find("drill")
+                if dr is not None and len(dr.atoms) >= 2:
+                    if dr.atoms[1].text == "oval" and len(dr.atoms) >= 4:
+                        dr.atoms[2].set_text(d_str)
+                        dr.atoms[3].set_text(d_str)
+                    else:
+                        dr.atoms[1].set_text(d_str)
+                else:
+                    new_dr = _cst.parse(f"(drill {d_str})".encode()).lists[0]
+                    pad.append_child(new_dr, b" ")
+            resized_count += 1
+
+    for spec in set_pads or []:
+        target_num = str(spec["number"])
+        nx = _fmt_mm(float(spec["x"]))
+        ny = _fmt_mm(float(spec["y"]))
+        sx = _fmt_mm(float(spec["size_x"]))
+        sy = _fmt_mm(float(spec["size_y"]))
+        for pad in fp.find_all("pad"):
+            if len(pad.atoms) < 2 or pad.atoms[1].text != target_num:
+                continue
+            at = pad.find("at")
+            if at is not None and len(at.atoms) >= 3:
+                at.atoms[1].set_text(nx)
+                at.atoms[2].set_text(ny)
+            sz = pad.find("size")
+            if sz is not None and len(sz.atoms) >= 3:
+                sz.atoms[1].set_text(sx)
+                sz.atoms[2].set_text(sy)
+            updated_pads_count += 1
+
+    new_bytes = _cst.serialize(tree)
+    if new_bytes != orig_bytes:
+        _atomic_write(fp_p, new_bytes)
+
+    return {
+        "footprint_path": str(fp_p),
+        "removed_count": removed_count,
+        "mirrored_count": mirrored_count,
+        "resized_count": resized_count,
+        "updated_pads_count": updated_pads_count,
+        "remaining_pads": len(fp.find_all("pad")),
+    }
+
+
 # ── Entry point ───────────────────────────────────────────────────
 
 

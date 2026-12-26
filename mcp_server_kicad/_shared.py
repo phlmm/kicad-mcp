@@ -1399,6 +1399,13 @@ def _upsert_root_symbol_instances(
     if target is None:
         return False
     tree, root, out_path, prefix = target
+    ver_node = root.find("version")
+    try:
+        sch_ver = int(ver_node.atoms[1].text) if ver_node is not None and len(ver_node.atoms) > 1 else 0
+    except (ValueError, IndexError):
+        sch_ver = 0
+    if sch_ver >= 20250114 and root.find("symbol_instances") is None:
+        return False
     for sym_uuid, reference, unit, value, footprint in entries:
         _upsert_entry(root, f"{prefix}/{sym_uuid}", reference, unit, value, footprint)
     _atomic_write(out_path, _cst.serialize(tree))

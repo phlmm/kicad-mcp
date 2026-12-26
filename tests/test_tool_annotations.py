@@ -44,7 +44,7 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
     },
     "footprint": {
         "read_only": ["list_lib_footprints", "get_footprint_info"],
-        "destructive": ["upgrade_footprint_lib", "normalize_footprints_klc"],
+        "destructive": ["upgrade_footprint_lib", "normalize_footprints_klc", "edit_footprint_pads"],
         "export": ["export_footprint_svg"],
     },
     "schematic": {

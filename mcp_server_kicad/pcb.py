@@ -5151,6 +5151,65 @@ def export_gerbers(
     )
 
 
+def _collect_local_3dshapes(
+    pcb_path: str, extra_3dmodel_dirs: list[str] | None = None
+) -> list[Path]:
+    """Find project-local *.3dshapes directories to overlay onto stock 3D models."""
+    pcb_p = Path(pcb_path).resolve()
+    candidates = [pcb_p.parent, pcb_p.parent.parent / "libs"]
+    if extra_3dmodel_dirs:
+        candidates.extend(Path(d).resolve() for d in extra_3dmodel_dirs)
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for base in candidates:
+        if not base.is_dir():
+            continue
+        if base.name.endswith(".3dshapes") and base not in seen:
+            seen.add(base)
+            found.append(base)
+            continue
+        for sub in sorted(base.glob("*.3dshapes")):
+            if sub.is_dir() and sub not in seen:
+                seen.add(sub)
+                found.append(sub)
+    return found
+
+
+def _run_cli_with_3d_overlay(
+    cmd: list[str], pcb_path: str, extra_3dmodel_dirs: list[str] | None = None
+) -> None:
+    """Run kicad-cli with optional temporary merged 3D model root for local *.3dshapes."""
+    import subprocess
+    from mcp_server_kicad._shared import _find_kicad_cli
+
+    local_dirs = _collect_local_3dshapes(pcb_path, extra_3dmodel_dirs)
+    if not local_dirs:
+        _run_cli(cmd)
+        return
+    base_3d = Path(os.environ.get("KICAD10_3DMODEL_DIR") or "/usr/share/kicad/3dmodels")
+    with tempfile.TemporaryDirectory(prefix="kicad_3d_overlay_") as tmp:
+        merged = Path(tmp)
+        if base_3d.is_dir():
+            for entry in base_3d.iterdir():
+                dst = merged / entry.name
+                if not dst.exists():
+                    dst.symlink_to(entry)
+        for ldir in local_dirs:
+            dst = merged / ldir.name
+            if dst.is_symlink() or dst.exists():
+                dst.unlink()
+            dst.symlink_to(ldir)
+        env = os.environ.copy()
+        for var in ("KICAD10_3DMODEL_DIR", "KICAD9_3DMODEL_DIR", "KICAD8_3DMODEL_DIR", "KISYS3DMOD"):
+            env[var] = str(merged)
+        exe = _find_kicad_cli()
+        if exe is None:
+            raise ToolError("kicad-cli not found.")
+        res = subprocess.run([exe, *cmd], env=env, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            raise ToolError(f"kicad-cli {' '.join(cmd[:3])} failed: {res.stderr.strip() or res.stdout.strip()}")
+
+
 @mcp.tool(annotations=_EXPORT)
 def export_3d(
     format: Literal["step", "stl", "glb", "render"] = "step",
@@ -5166,10 +5225,14 @@ def export_3d(
     floor: bool = False,
     use_board_stackup_colors: bool = False,
     no_dnp: bool = False,
+    extra_3dmodel_dirs: list[str] | None = None,
 ) -> Model3dExportResult:
     """Export PCB 3D model or render 3D view to image.
 
     `render` fills width, height and side; the mesh formats leave them unset.
+    Automatically overlays project-local `*.3dshapes` directories (beside the
+    board, under `../libs/`, or passed via `extra_3dmodel_dirs`) onto stock
+    KiCad 10 3D models via a temporary symlink directory.
 
     Args:
         format: Output format - "step", "stl", "glb", or "render" (PNG image)
@@ -5185,6 +5248,7 @@ def export_3d(
         floor: Enable floor/shadows/post-processing (render only)
         use_board_stackup_colors: Use stackup colors (render only)
         no_dnp: Exclude DNP 3D models (STEP only)
+        extra_3dmodel_dirs: Optional extra directories containing *.3dshapes folders
     """
     _require_kicad_path(pcb_path, "board")
     # See export_pcb: the enum is for the model, this is for direct callers.
@@ -5221,7 +5285,7 @@ def export_3d(
         if use_board_stackup_colors:
             cmd.append("--use-board-stackup-colors")
         cmd.append(pcb_path)
-        _run_cli(cmd)
+        _run_cli_with_3d_overlay(cmd, pcb_path, extra_3dmodel_dirs)
         meta = _file_meta(out_path)
         return Model3dExportResult(
             path=meta["path"],
@@ -5242,7 +5306,7 @@ def export_3d(
         if no_dnp:
             cmd.append("--no-dnp")
     cmd.append(pcb_path)
-    _run_cli(cmd)
+    _run_cli_with_3d_overlay(cmd, pcb_path, extra_3dmodel_dirs)
     meta = _file_meta(out_path)
     return Model3dExportResult(path=meta["path"], size_bytes=meta["size_bytes"], format=fmt)
 

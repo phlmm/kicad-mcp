@@ -50,11 +50,12 @@ This cloned fork of `mcp-server-kicad` (`GPL-3.0-or-later`, preserving `LICENSE`
 - `add_symbol`: extended with `is_local_power`, `hide_pin_names`, `hide_pin_numbers`, `duplicate_pin_numbers_are_jumpers`, `jumper_pin_groups`, and per-pin `alternates`.
 - `export_symbol_pins_csv` / `import_symbol_pins_csv`.
 - `normalize_footprints_klc`: CST-preserving KLC normalization (`F5.1`..`F9.3`) with `skip_anchor_recenter` and zero `.bak` files.
+- `edit_footprint_pads`: CST-preserving pad mirroring (`mirror_pads_y`), targeted duplicate/spurious pad removal (`remove_pads_at`), and pad/drill resizing (`resize_pads`) with zero `.bak` files.
 - `normalize_symbols_klc` / `sync_schematic_lib_symbols`: CST-preserving symbol KLC normalization (preserves all pin coordinates) and embedded schematic `(lib_symbols ...)` sync (supports both `Lib:Name` and bare unprefixed `Name` entries).
 - `create_pcb` (native KiCad 10 `version 20260206` 2/4/6-layer board with Edge.Cuts, `aux_axis_origin`, and physical FR-4/ENIG stackup), `configure_pcb_stackup`, `upgrade_pcb`.
 - `list_pcb_vias` (annular ring + IPC-4761 flags), `add_via` / `add_thermal_vias` with `ipc4761_type` (`default | tented | type_vii_filled_capped`).
 - `add_pcb_group` / `list_pcb_groups` / `remove_pcb_group` (native KiCad 10 PCB groups).
-- `run_drc` (`schematic_parity=True`, `all_track_errors=True`), `export_3d` (variant, perspective, rotate, floor, stackup colors, `no_dnp`), `export_positions` (variant, `exclude_dnp`, `smd_only`, `use_drill_file_origin`), `export_ipc2581` (variant + BOM columns), `export_odb`, `export_ipcd356`.
+- `run_drc` (`schematic_parity=True`, `all_track_errors=True`), `export_3d` (variant, perspective, rotate, floor, stackup colors, `no_dnp`, and automatic project-local `*.3dshapes` overlay via `extra_3dmodel_dirs`), `export_positions` (variant, `exclude_dnp`, `smd_only`, `use_drill_file_origin`), `export_ipc2581` (variant + BOM columns), `export_odb`, `export_ipcd356`.
 - `run_klc_check` (supports `exclude_rules` and `exclude_dual_anchor_f6_2`), `run_kibot_preflight` (auto-populates `KICAD*`/`KICAD10_*` env dirs), and `export_interactive_bom` (handles empty PCB stubs cleanly).
 - `export_design_block` / `place_design_block`: reusable sub-circuit stamps with `design_block.json` and optional native `(group ...)` wrapping.
 - `add_custom_drc_rule` / `list_custom_drc_rules`: `.kicad_dru` `(version 1)` authoring.
