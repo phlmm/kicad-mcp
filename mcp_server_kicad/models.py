@@ -247,6 +247,7 @@ class DrcResult(BaseModel):
     violations: list[dict]
     unconnected_count: int
     unconnected_items: list[dict]
+    parity_violations: list[dict] | None = None
     note: str | None = None
 
 

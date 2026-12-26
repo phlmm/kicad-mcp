@@ -3188,6 +3188,7 @@ def add_via(
     drill: float = 0.3,
     net: int = 0,
     layers: list[str] | None = None,
+    ipc4761_type: Literal["default", "tented", "type_vii_filled_capped"] = "default",
     pcb_path: str = PCB_PATH,
 ) -> str:
     """Add a via at a position.
@@ -3226,6 +3227,7 @@ def add_via(
         a.set_text(name)
         layers_node.children.append(a)
     _set_item_net(node, root, net)
+    _apply_ipc4761_via(node, ipc4761_type)
     node.find("uuid").atoms[1].set_text(_gen_uuid())
     _splice_pcb_node(root, node)
     _atomic_write(key, _cst.serialize(tree))
@@ -3715,6 +3717,7 @@ def add_thermal_vias(
     via_size: float = 0.8,
     via_drill: float = 0.3,
     net_name: str | None = None,
+    ipc4761_type: Literal["default", "tented", "type_vii_filled_capped"] = "default",
     pcb_path: str = PCB_PATH,
 ) -> ThermalViasResult:
     """Add a grid of thermal vias under a footprint pad.
@@ -3800,6 +3803,7 @@ def add_thermal_vias(
     _set_item_net(via, root, via_net)
     via.find("size").atoms[1].set_text(_num(via_size, PCB_IU_PER_MM))
     via.find("drill").atoms[1].set_text(_num(via_drill, PCB_IU_PER_MM))
+    _apply_ipc4761_via(via, ipc4761_type)
 
     # Generate grid centered on pad
     vias_added = 0
@@ -4912,7 +4916,12 @@ def _refill_or_note(
 
 
 @mcp.tool(annotations=_EXPORT)
-def run_drc(pcb_path: str = PCB_PATH, output_dir: str = OUTPUT_DIR) -> DrcResult:
+def run_drc(
+    pcb_path: str = PCB_PATH,
+    output_dir: str = OUTPUT_DIR,
+    schematic_parity: bool = False,
+    all_track_errors: bool = False,
+) -> DrcResult:
     """Run Design Rules Check (DRC) on a PCB.
 
     Returns structured report with violations.
@@ -4921,24 +4930,24 @@ def run_drc(pcb_path: str = PCB_PATH, output_dir: str = OUTPUT_DIR) -> DrcResult
         pcb_path: Path to .kicad_pcb file. Optional; omit to use the configured default.
         output_dir: Directory for report file (default: same as PCB).
             Optional; omit to use the configured default.
+        schematic_parity: Run KiCad --schematic-parity check (default False)
+        all_track_errors: Report all errors for each track (default False)
     """
     _require_kicad_path(pcb_path, "board")
     out_dir = output_dir or str(Path(pcb_path).parent)
     out_path = str(Path(out_dir) / (Path(pcb_path).stem + "-drc.json"))
-    # --refill-zones rather than --check-zones: pcb drc does not take the latter,
-    # and the two are not spelled the same for the same job. DRC's failure mode
-    # is also different from an export's, hence its own consequence sentence.
     refill, note = _refill_or_note(
         "--refill-zones",
         pcb_path,
         "DRC reads the stored fill, so it reports connectivity errors the design does not have.",
     )
-    _run_cli(
-        ["pcb", "drc", "--format", "json", "--severity-all", "--output", out_path]
-        + refill
-        + [pcb_path],
-        check=False,
-    )
+    cmd = ["pcb", "drc", "--format", "json", "--severity-all", "--output", out_path]
+    if schematic_parity:
+        cmd.append("--schematic-parity")
+    if all_track_errors:
+        cmd.append("--all-track-errors")
+    cmd += refill + [pcb_path]
+    _run_cli(cmd, check=False)
     try:
         with open(out_path, encoding="utf-8") as f:
             report = json.load(f)
@@ -4946,6 +4955,7 @@ def run_drc(pcb_path: str = PCB_PATH, output_dir: str = OUTPUT_DIR) -> DrcResult
         raise ToolError("DRC failed to produce output file")
     violations = report.get("violations", [])
     unconnected = report.get("unconnected_items", [])
+    parity = report.get("schematic_parity", [])
     return DrcResult(
         source=report.get("source", ""),
         kicad_version=report.get("kicad_version", ""),
@@ -4953,6 +4963,7 @@ def run_drc(pcb_path: str = PCB_PATH, output_dir: str = OUTPUT_DIR) -> DrcResult
         violations=violations,
         unconnected_count=len(unconnected),
         unconnected_items=unconnected,
+        parity_violations=parity if schematic_parity else None,
         note=note,
     )
 
@@ -5149,6 +5160,12 @@ def export_3d(
     height: int = 900,
     side: str = "top",
     quality: str = "basic",
+    variant: str = "",
+    perspective: bool = False,
+    rotate: str = "",
+    floor: bool = False,
+    use_board_stackup_colors: bool = False,
+    no_dnp: bool = False,
 ) -> Model3dExportResult:
     """Export PCB 3D model or render 3D view to image.
 
@@ -5162,6 +5179,12 @@ def export_3d(
         height: Image height in pixels (render only)
         side: View side: top, bottom, left, right, front, back (render only)
         quality: Render quality: basic, high (render only)
+        variant: Optional KiCad 10 design variant name
+        perspective: Use perspective projection (render only)
+        rotate: Rotation vector e.g. '-45,0,45' for isometric view (render only)
+        floor: Enable floor/shadows/post-processing (render only)
+        use_board_stackup_colors: Use stackup colors (render only)
+        no_dnp: Exclude DNP 3D models (STEP only)
     """
     _require_kicad_path(pcb_path, "board")
     # See export_pcb: the enum is for the model, this is for direct callers.
@@ -5171,24 +5194,34 @@ def export_3d(
 
     if fmt == "render":
         out_dir = output_dir or str(Path(pcb_path).parent)
-        out_path = str(Path(out_dir) / (Path(pcb_path).stem + f"-3d-{side}.png"))
-        _run_cli(
-            [
-                "pcb",
-                "render",
-                "--width",
-                str(width),
-                "--height",
-                str(height),
-                "--side",
-                side,
-                "--quality",
-                quality,
-                "--output",
-                out_path,
-                pcb_path,
-            ]
-        )
+        suffix = f"-3d-{variant}-{side}.png" if variant else f"-3d-{side}.png"
+        out_path = str(Path(out_dir) / (Path(pcb_path).stem + suffix))
+        cmd = [
+            "pcb",
+            "render",
+            "--width",
+            str(width),
+            "--height",
+            str(height),
+            "--side",
+            side,
+            "--quality",
+            quality,
+            "--output",
+            out_path,
+        ]
+        if variant:
+            cmd += ["--variant", variant]
+        if perspective:
+            cmd.append("--perspective")
+        if rotate:
+            cmd += ["--rotate", rotate]
+        if floor:
+            cmd.append("--floor")
+        if use_board_stackup_colors:
+            cmd.append("--use-board-stackup-colors")
+        cmd.append(pcb_path)
+        _run_cli(cmd)
         meta = _file_meta(out_path)
         return Model3dExportResult(
             path=meta["path"],
@@ -5202,32 +5235,52 @@ def export_3d(
     # STEP / STL / GLB path
     out_dir = output_dir or str(Path(pcb_path).parent)
     out_path = str(Path(out_dir) / (Path(pcb_path).stem + f".{fmt}"))
-    _run_cli(["pcb", "export", fmt, "--output", out_path, pcb_path])
+    cmd = ["pcb", "export", fmt, "--output", out_path]
+    if fmt == "step":
+        if variant:
+            cmd += ["--variant", variant]
+        if no_dnp:
+            cmd.append("--no-dnp")
+    cmd.append(pcb_path)
+    _run_cli(cmd)
     meta = _file_meta(out_path)
     return Model3dExportResult(path=meta["path"], size_bytes=meta["size_bytes"], format=fmt)
 
 
 @mcp.tool(annotations=_EXPORT)
 def export_positions(
-    pcb_path: str = PCB_PATH, output_dir: str = OUTPUT_DIR
+    pcb_path: str = PCB_PATH,
+    output_dir: str = OUTPUT_DIR,
+    variant: str = "",
+    exclude_dnp: bool = False,
+    smd_only: bool = False,
+    use_drill_file_origin: bool = False,
 ) -> PositionExportResult:
     """Export component position file (pick and place) as CSV, in millimetres (mm).
-
-    The columns are Ref, Val, Package, PosX, PosY, Rot and Side. PosX and PosY
-    are the footprint's position in millimetres, with the board's Y axis
-    negated; Rot is its angle in degrees; Side is top or bottom.
 
     Args:
         pcb_path: Path to .kicad_pcb file. Optional; omit to use the configured default.
         output_dir: Output directory. Optional; omit to use the configured default.
+        variant: Optional KiCad 10 design variant name
+        exclude_dnp: Exclude DNP footprints (default False)
+        smd_only: Include only SMD footprints (default False)
+        use_drill_file_origin: Use aux/drill file origin (default False)
     """
     _require_kicad_path(pcb_path, "board")
     out_dir = output_dir or str(Path(pcb_path).parent)
-    out_path = str(Path(out_dir) / (Path(pcb_path).stem + "-pos.csv"))
-    # kicad-cli's position file is in inches unless told otherwise.
-    _run_cli(
-        ["pcb", "export", "pos", "--format", "csv", "--units", "mm", "--output", out_path, pcb_path]
-    )
+    suffix = f"-{variant}-pos.csv" if variant else "-pos.csv"
+    out_path = str(Path(out_dir) / (Path(pcb_path).stem + suffix))
+    cmd = ["pcb", "export", "pos", "--format", "csv", "--units", "mm", "--output", out_path]
+    if variant:
+        cmd += ["--variant", variant]
+    if exclude_dnp:
+        cmd.append("--exclude-dnp")
+    if smd_only:
+        cmd.append("--smd-only")
+    if use_drill_file_origin:
+        cmd.append("--use-drill-file-origin")
+    cmd.append(pcb_path)
+    _run_cli(cmd)
     meta = _file_meta(out_path)
     with open(out_path, encoding="utf-8") as f:
         component_count = max(0, len(f.readlines()) - 1)
@@ -5247,6 +5300,10 @@ def export_ipc2581(
     compress: bool = False,
     version: str = "C",
     units: str = "mm",
+    variant: str = "",
+    bom_col_int_id: str = "",
+    bom_col_mfg_pn: str = "",
+    bom_col_mfg: str = "",
 ) -> ExportResult:
     """Export PCB in IPC-2581 format for manufacturing data exchange.
 
@@ -5258,6 +5315,10 @@ def export_ipc2581(
         compress: Compress output file
         version: IPC-2581 version (default: "C")
         units: Output units - "mm" or "in"
+        variant: Optional KiCad 10 design variant name
+        bom_col_int_id: Field name for internal BOM ID (e.g. LineID)
+        bom_col_mfg_pn: Field name for MPN
+        bom_col_mfg: Field name for Manufacturer
     """
     _require_kicad_path(pcb_path, "board")
     out = output or str(Path(OUTPUT_DIR or Path(pcb_path).parent) / (Path(pcb_path).stem + ".xml"))
@@ -5270,6 +5331,14 @@ def export_ipc2581(
         args += ["--version", version]
     if units != "mm":
         args += ["--units", units]
+    if variant:
+        args += ["--variant", variant]
+    if bom_col_int_id:
+        args += ["--bom-col-int-id", bom_col_int_id]
+    if bom_col_mfg_pn:
+        args += ["--bom-col-mfg-pn", bom_col_mfg_pn]
+    if bom_col_mfg:
+        args += ["--bom-col-mfg", bom_col_mfg]
     result = _run_cli(args, check=False)
     if result.returncode != 0:
         raise ToolError(result.stderr.strip())
@@ -5278,8 +5347,6 @@ def export_ipc2581(
         path=meta["path"],
         size_bytes=meta["size_bytes"],
         format="ipc2581",
-        # The one export that keeps the note on every KiCad: --check-zones is
-        # not offered on ipc2581, only on dxf, gerbers, pdf, ps and svg.
         note=_unfilled_zone_note(pcb_path),
     )
 
@@ -5808,6 +5875,166 @@ def export_interactive_bom(
     }
 
 
+_EMPTY_PCB_K10_TPL = (
+    b"(kicad_pcb\n"
+    b"\t(version 20260206)\n"
+    b'\t(generator "pcbnew")\n'
+    b'\t(generator_version "10.0")\n'
+    b"\t(general\n"
+    b"\t\t(thickness 1.6)\n"
+    b"\t\t(legacy_teardrops no)\n"
+    b"\t)\n"
+    b'\t(paper "A4")\n'
+    b"\t(layers\n"
+    b'\t\t(0 "F.Cu" signal)\n'
+    b'\t\t(2 "B.Cu" signal)\n'
+    b'\t\t(9 "F.Adhes" user "F.Adhesive")\n'
+    b'\t\t(11 "B.Adhes" user "B.Adhesive")\n'
+    b'\t\t(13 "F.Paste" user)\n'
+    b'\t\t(15 "B.Paste" user)\n'
+    b'\t\t(5 "F.SilkS" user "F.Silkscreen")\n'
+    b'\t\t(7 "B.SilkS" user "B.Silkscreen")\n'
+    b'\t\t(1 "F.Mask" user)\n'
+    b'\t\t(3 "B.Mask" user)\n'
+    b'\t\t(17 "Dwgs.User" user "User.Drawings")\n'
+    b'\t\t(19 "Cmts.User" user "User.Comments")\n'
+    b'\t\t(21 "Eco1.User" user "User.Eco1")\n'
+    b'\t\t(23 "Eco2.User" user "User.Eco2")\n'
+    b'\t\t(25 "Edge.Cuts" user)\n'
+    b'\t\t(27 "Margin" user)\n'
+    b'\t\t(31 "F.CrtYd" user "F.Courtyard")\n'
+    b'\t\t(29 "B.CrtYd" user "B.Courtyard")\n'
+    b'\t\t(35 "F.Fab" user)\n'
+    b'\t\t(33 "B.Fab" user)\n'
+    b'\t\t(39 "User.1" user)\n'
+    b'\t\t(41 "User.2" user)\n'
+    b'\t\t(43 "User.3" user)\n'
+    b'\t\t(45 "User.4" user)\n'
+    b"\t)\n"
+    b"\t(setup\n"
+    b"\t\t(pad_to_mask_clearance 0)\n"
+    b"\t\t(allow_soldermask_bridges_in_footprints no)\n"
+    b"\t\t(tenting\n"
+    b"\t\t\t(front yes)\n"
+    b"\t\t\t(back yes)\n"
+    b"\t\t)\n"
+    b"\t\t(covering\n"
+    b"\t\t\t(front no)\n"
+    b"\t\t\t(back no)\n"
+    b"\t\t)\n"
+    b"\t\t(plugging\n"
+    b"\t\t\t(front no)\n"
+    b"\t\t\t(back no)\n"
+    b"\t\t)\n"
+    b"\t\t(capping no)\n"
+    b"\t\t(filling no)\n"
+    b"\t\t(pcbplotparams\n"
+    b"\t\t\t(layerselection 0x00000000_00000000_55555555_5755f5ff)\n"
+    b"\t\t\t(plot_on_all_layers_selection 0x00000000_00000000_00000000_00000000)\n"
+    b"\t\t\t(disableapertmacros no)\n"
+    b"\t\t\t(usegerberextensions no)\n"
+    b"\t\t\t(usegerberattributes yes)\n"
+    b"\t\t\t(usegerberadvancedattributes yes)\n"
+    b"\t\t\t(creategerberjobfile yes)\n"
+    b"\t\t\t(dashed_line_dash_ratio 12.000000)\n"
+    b"\t\t\t(dashed_line_gap_ratio 3.000000)\n"
+    b"\t\t\t(svgprecision 4)\n"
+    b"\t\t\t(plotframeref no)\n"
+    b"\t\t\t(mode 1)\n"
+    b"\t\t\t(useauxorigin no)\n"
+    b"\t\t\t(hpglpennumber 1)\n"
+    b"\t\t\t(hpglpenspeed 20)\n"
+    b"\t\t\t(hpglpendiameter 15.000000)\n"
+    b"\t\t\t(pdf_front_fp_property_popups yes)\n"
+    b"\t\t\t(pdf_back_fp_property_popups yes)\n"
+    b"\t\t\t(pdf_metadata yes)\n"
+    b"\t\t\t(pdf_single_document no)\n"
+    b"\t\t\t(dxfpolygonmode yes)\n"
+    b"\t\t\t(dxfimperialunits yes)\n"
+    b"\t\t\t(dxfusepcbnewfont yes)\n"
+    b"\t\t\t(psnegative no)\n"
+    b"\t\t\t(psa4output no)\n"
+    b"\t\t\t(plot_black_and_white yes)\n"
+    b"\t\t\t(sketchpadsonfab no)\n"
+    b"\t\t\t(plotpadnumbers no)\n"
+    b"\t\t\t(hidednponfab no)\n"
+    b"\t\t\t(sketchdnponfab yes)\n"
+    b"\t\t\t(crossoutdnponfab yes)\n"
+    b"\t\t\t(subtractmaskfromsilk no)\n"
+    b"\t\t\t(outputformat 1)\n"
+    b"\t\t\t(mirror no)\n"
+    b"\t\t\t(drillshape 1)\n"
+    b"\t\t\t(scaleselection 1)\n"
+    b'\t\t\t(outputdirectory "")\n'
+    b"\t\t)\n"
+    b"\t)\n"
+    b"\t(embedded_fonts no)\n"
+    b")\n"
+)
+
+
+def _apply_ipc4761_via(node, ipc4761_type: str) -> None:
+    if ipc4761_type == "default":
+        return
+    for k in ("tenting", "covering", "plugging", "capping", "filling"):
+        for old in list(node.find_all(k)):
+            node.children.remove(old)
+    anchor = node.find("net")
+    idx = node.children.index(anchor) if anchor is not None else len(node.children)
+    if ipc4761_type == "tented":
+        blocks = [b"(tenting\n\t\t\t(front yes)\n\t\t\t(back yes)\n\t\t)"]
+    elif ipc4761_type == "type_vii_filled_capped":
+        blocks = [
+            b"(tenting\n\t\t\t(front yes)\n\t\t\t(back yes)\n\t\t)",
+            b"(capping yes)",
+            b"(plugging\n\t\t\t(front yes)\n\t\t\t(back yes)\n\t\t)",
+            b"(filling yes)",
+        ]
+    else:
+        raise ToolError(f"Unsupported ipc4761_type: {ipc4761_type}")
+    for blk in blocks:
+        bn = _cst.parse(blk).lists[0]
+        bn.sep = b"\n\t\t"
+        node.children.insert(idx, bn)
+        idx += 1
+
+
+def _build_6l_stackup_bytes(
+    copper_finish: str = "ENIG",
+    cu_outer_mm: float = 0.035,
+    cu_inner_mm: float = 0.035,
+    er: float = 4.3,
+    loss_tangent: float = 0.018,
+    prepreg_outer_mm: float = 0.090,
+    core_outer_mm: float = 0.500,
+    prepreg_center_mm: float = 0.210,
+) -> bytes:
+    """Build a balanced 6-layer 1.60 mm 1 oz/1 oz FR-4 ENIG KiCad 10 stackup block."""
+    return (
+        f"(stackup\n"
+        f'\t\t\t(layer "F.SilkS" (type "Top Silk Screen"))\n'
+        f'\t\t\t(layer "F.Paste" (type "Top Solder Paste"))\n'
+        f'\t\t\t(layer "F.Mask" (type "Top Solder Mask") (thickness 0.01))\n'
+        f'\t\t\t(layer "F.Cu" (type "copper") (thickness {cu_outer_mm:g}))\n'
+        f'\t\t\t(layer "dielectric 1" (type "prepreg") (thickness {prepreg_outer_mm:g}) (material "FR4") (epsilon_r {er:g}) (loss_tangent {loss_tangent:g}))\n'
+        f'\t\t\t(layer "In1.Cu" (type "copper") (thickness {cu_inner_mm:g}))\n'
+        f'\t\t\t(layer "dielectric 2" (type "core") (thickness {core_outer_mm:g}) (material "FR4") (epsilon_r {er:g}) (loss_tangent {loss_tangent:g}))\n'
+        f'\t\t\t(layer "In2.Cu" (type "copper") (thickness {cu_inner_mm:g}))\n'
+        f'\t\t\t(layer "dielectric 3" (type "prepreg") (thickness {prepreg_center_mm:g}) (material "FR4") (epsilon_r {er:g}) (loss_tangent {loss_tangent:g}))\n'
+        f'\t\t\t(layer "In3.Cu" (type "copper") (thickness {cu_inner_mm:g}))\n'
+        f'\t\t\t(layer "dielectric 4" (type "core") (thickness {core_outer_mm:g}) (material "FR4") (epsilon_r {er:g}) (loss_tangent {loss_tangent:g}))\n'
+        f'\t\t\t(layer "In4.Cu" (type "copper") (thickness {cu_inner_mm:g}))\n'
+        f'\t\t\t(layer "dielectric 5" (type "prepreg") (thickness {prepreg_outer_mm:g}) (material "FR4") (epsilon_r {er:g}) (loss_tangent {loss_tangent:g}))\n'
+        f'\t\t\t(layer "B.Cu" (type "copper") (thickness {cu_outer_mm:g}))\n'
+        f'\t\t\t(layer "B.Mask" (type "Bottom Solder Mask") (thickness 0.01))\n'
+        f'\t\t\t(layer "B.Paste" (type "Bottom Solder Paste"))\n'
+        f'\t\t\t(layer "B.SilkS" (type "Bottom Silk Screen"))\n'
+        f'\t\t\t(copper_finish "{copper_finish}")\n'
+        f"\t\t\t(dielectric_constraints yes)\n"
+        f"\t\t)"
+    ).encode()
+
+
 @mcp.tool(annotations=_ADDITIVE)
 def create_pcb(
     pcb_path: str,
@@ -5817,8 +6044,12 @@ def create_pcb(
     origin_y: float = 20.0,
     copper_layers: int = 6,
     overwrite: bool = False,
+    aux_origin_x: float | None = None,
+    aux_origin_y: float | None = None,
+    configure_stackup: bool = True,
+    copper_finish: str = "ENIG",
 ) -> dict:
-    """Create a valid KiCad .kicad_pcb file with optional 6-layer stackup and Edge.Cuts outline.
+    """Create a native KiCad 10 (version 20260206) .kicad_pcb file with Edge.Cuts and stackup.
 
     Args:
         pcb_path: Destination .kicad_pcb file path
@@ -5828,6 +6059,10 @@ def create_pcb(
         origin_y: Top-left Y origin of Edge.Cuts rectangle in mm
         copper_layers: Copper layer count (2, 4, or 6; default 6)
         overwrite: Replace an existing .kicad_pcb when True (default False)
+        aux_origin_x: Optional drill/place aux origin X in mm
+        aux_origin_y: Optional drill/place aux origin Y in mm
+        configure_stackup: Write physical 6-layer 1 oz/1 oz FR-4 stackup when copper_layers==6
+        copper_finish: Surface finish name (default "ENIG")
     """
     dst = Path(pcb_path).resolve()
     if dst.suffix != ".kicad_pcb":
@@ -5837,7 +6072,7 @@ def create_pcb(
     if copper_layers not in (2, 4, 6):
         raise ToolError("copper_layers must be 2, 4, or 6")
 
-    tree = _cst.parse(_EMPTY_PCB_TPL)
+    tree = _cst.parse(_EMPTY_PCB_K10_TPL)
     root = tree.lists[0]
 
     # Insert inner copper layers between F.Cu and B.Cu for 4/6-layer boards
@@ -5861,6 +6096,19 @@ def create_pcb(
                 ln.sep = bcu.sep
                 layers_node.children.insert(idx, ln)
 
+    setup = root.find("setup")
+    if setup is not None:
+        if configure_stackup and copper_layers == 6:
+            st_node = _cst.parse(_build_6l_stackup_bytes(copper_finish=copper_finish)).lists[0]
+            st_node.sep = b"\n\t\t"
+            setup.children.insert(1, st_node)
+        if aux_origin_x is not None and aux_origin_y is not None:
+            aux = _cst.parse(f"(aux_axis_origin {float(aux_origin_x):g} {float(aux_origin_y):g})".encode()).lists[0]
+            aux.sep = b"\n\t\t"
+            pp = setup.find("pcbplotparams")
+            idx = setup.children.index(pp) if pp is not None else len(setup.children)
+            setup.children.insert(idx, aux)
+
     edge_count = 0
     if width_mm > 0 and height_mm > 0:
         x1, y1 = float(origin_x), float(origin_y)
@@ -5875,19 +6123,19 @@ def create_pcb(
         insert_idx = root.children.index(emb) if emb is not None else len(root.children)
         for sx, sy, ex, ey in segs:
             line_bytes = (
-                f'(gr_line\r\n'
-                f'\t\t(start {sx:g} {sy:g})\r\n'
-                f'\t\t(end {ex:g} {ey:g})\r\n'
-                f'\t\t(stroke\r\n'
-                f'\t\t\t(width 0.1)\r\n'
-                f'\t\t\t(type solid)\r\n'
-                f'\t\t)\r\n'
-                f'\t\t(layer "Edge.Cuts")\r\n'
-                f'\t\t(uuid "{_gen_uuid()}")\r\n'
-                f'\t)'
+                f"(gr_line\n"
+                f"\t\t(start {sx:g} {sy:g})\n"
+                f"\t\t(end {ex:g} {ey:g})\n"
+                f"\t\t(stroke\n"
+                f"\t\t\t(width 0.1)\n"
+                f"\t\t\t(type solid)\n"
+                f"\t\t)\n"
+                f'\t\t(layer "Edge.Cuts")\n'
+                f'\t\t(uuid "{_gen_uuid()}")\n'
+                f"\t)"
             ).encode()
             ln = _cst.parse(line_bytes).lists[0]
-            ln.sep = b"\r\n\t"
+            ln.sep = b"\n\t"
             root.children.insert(insert_idx, ln)
             insert_idx += 1
             edge_count += 1
@@ -5896,13 +6144,264 @@ def create_pcb(
     _atomic_write(dst, _cst.serialize(tree))
     return {
         "pcb_path": str(dst),
+        "version": 20260206,
         "copper_layers": copper_layers,
         "width_mm": float(width_mm),
         "height_mm": float(height_mm),
         "origin_x": float(origin_x),
         "origin_y": float(origin_y),
         "edge_cuts_segments": edge_count,
+        "stackup_configured": bool(configure_stackup and copper_layers == 6),
+        "copper_finish": copper_finish,
     }
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def configure_pcb_stackup(
+    pcb_path: str = PCB_PATH,
+    copper_finish: str = "ENIG",
+    cu_outer_mm: float = 0.035,
+    cu_inner_mm: float = 0.035,
+    er: float = 4.3,
+    loss_tangent: float = 0.018,
+    aux_origin_x: float | None = None,
+    aux_origin_y: float | None = None,
+) -> dict:
+    """Write/replace a balanced 6-layer 1.60 mm FR-4 KiCad 10 stackup block and optional aux origin."""
+    tree, root, key = _open_pcb_cst(pcb_path)
+    setup = root.find("setup")
+    if setup is None:
+        raise ToolError("Board is missing (setup ...) section.")
+    for old_st in list(setup.find_all("stackup")):
+        setup.children.remove(old_st)
+    st_node = _cst.parse(
+        _build_6l_stackup_bytes(
+            copper_finish=copper_finish,
+            cu_outer_mm=cu_outer_mm,
+            cu_inner_mm=cu_inner_mm,
+            er=er,
+            loss_tangent=loss_tangent,
+        )
+    ).lists[0]
+    st_node.sep = b"\n\t\t"
+    setup.children.insert(1, st_node)
+    if aux_origin_x is not None and aux_origin_y is not None:
+        for old_a in list(setup.find_all("aux_axis_origin")):
+            setup.children.remove(old_a)
+        aux = _cst.parse(f"(aux_axis_origin {float(aux_origin_x):g} {float(aux_origin_y):g})".encode()).lists[0]
+        aux.sep = b"\n\t\t"
+        pp = setup.find("pcbplotparams")
+        idx = setup.children.index(pp) if pp is not None else len(setup.children)
+        setup.children.insert(idx, aux)
+    _atomic_write(key, _cst.serialize(tree))
+    return {
+        "pcb_path": str(key),
+        "copper_finish": copper_finish,
+        "cu_outer_mm": cu_outer_mm,
+        "cu_inner_mm": cu_inner_mm,
+        "er": er,
+        "loss_tangent": loss_tangent,
+        "dielectric_constraints": True,
+    }
+
+
+@mcp.tool(annotations=_DESTRUCTIVE)
+def upgrade_pcb(pcb_path: str = PCB_PATH, create_backup: bool = False) -> dict:
+    """Atomically upgrade a .kicad_pcb file to native KiCad 10 format via kicad-cli pcb upgrade."""
+    import shutil
+
+    src = Path(_require_kicad_path(pcb_path, "board")).resolve()
+    _, root_b, _ = _open_pcb_cst(str(src))
+    ver_before = _board_version(root_b)
+    if create_backup:
+        shutil.copy2(src, src.with_name(src.name + ".bak"))
+    with tempfile.TemporaryDirectory() as td:
+        tmp_pcb = Path(td) / src.name
+        shutil.copy2(src, tmp_pcb)
+        res = _run_cli(["pcb", "upgrade", str(tmp_pcb)], check=False)
+        if res.returncode != 0:
+            raise ToolError(f"kicad-cli pcb upgrade failed: {res.stderr.strip()}")
+        data = tmp_pcb.read_bytes()
+    _atomic_write(src, data)
+    _BOARD_CACHE.pop(str(src), None)
+    _, root_a, _ = _open_pcb_cst(str(src))
+    ver_after = _board_version(root_a)
+    return {
+        "pcb_path": str(src),
+        "before_version": ver_before,
+        "after_version": ver_after,
+        "upgraded": ver_after != ver_before,
+    }
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def list_pcb_vias(pcb_path: str = PCB_PATH) -> list[dict]:
+    """List every via on the PCB with geometry, annular ring, net, and KiCad 10 IPC-4761 attributes."""
+    _, root, _ = _open_pcb_cst(pcb_path)
+    out: list[dict] = []
+    for via in root.find_all("via"):
+        at = via.find("at")
+        sz = via.find("size")
+        dr = via.find("drill")
+        if at is None or sz is None or dr is None:
+            continue
+        x, y = _xy(at)
+        size = float(sz.atoms[1].text)
+        drill = float(dr.atoms[1].text)
+        lyrs_n = via.find("layers")
+        layers = [a.text for a in lyrs_n.atoms[1:]] if lyrs_n is not None else []
+        u_n = via.find("uuid")
+
+        def _fb_dict(head: str) -> dict[str, str]:
+            nd = via.find(head)
+            if nd is None:
+                return {}
+            res_d: dict[str, str] = {}
+            for ch in nd.lists:
+                if len(ch.atoms) >= 2:
+                    res_d[ch.atoms[0].text] = ch.atoms[1].text
+            return res_d
+
+        cap_n = via.find("capping")
+        fill_n = via.find("filling")
+        plug_d = _fb_dict("plugging")
+        tent_d = _fb_dict("tenting")
+        cov_d = _fb_dict("covering")
+        is_type_vii = (
+            cap_n is not None and len(cap_n.atoms) >= 2 and cap_n.atoms[1].text == "yes"
+            and fill_n is not None and len(fill_n.atoms) >= 2 and fill_n.atoms[1].text == "yes"
+            and plug_d.get("front") == "yes" and plug_d.get("back") == "yes"
+        )
+        out.append(
+            {
+                "uuid": u_n.atoms[1].text if u_n is not None and len(u_n.atoms) >= 2 else "",
+                "x": x,
+                "y": y,
+                "size": size,
+                "drill": drill,
+                "annular_ring": round((size - drill) * 0.5, 4),
+                "layers": layers,
+                "net": _net_name_of(root, via),
+                "tenting": tent_d,
+                "covering": cov_d,
+                "plugging": plug_d,
+                "capping": cap_n.atoms[1].text if cap_n is not None and len(cap_n.atoms) >= 2 else "",
+                "filling": fill_n.atoms[1].text if fill_n is not None and len(fill_n.atoms) >= 2 else "",
+                "is_type_vii": is_type_vii,
+            }
+        )
+    return out
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def add_pcb_group(
+    group_name: str,
+    member_references: list[str] | None = None,
+    member_uuids: list[str] | None = None,
+    pcb_path: str = PCB_PATH,
+) -> dict:
+    """Create or replace a native KiCad 10 PCB (group ...) container."""
+    tree, root, key = _open_pcb_cst(pcb_path)
+    uuids: list[str] = list(member_uuids or [])
+    if member_references:
+        ref_set = set(member_references)
+        for fp in root.find_all("footprint"):
+            if _fp_prop_cst(fp, "Reference") in ref_set:
+                u = fp.find("uuid")
+                if u is not None and len(u.atoms) >= 2:
+                    uuids.append(u.atoms[1].text)
+    # Remove member UUIDs from any existing group to avoid KiCad group conflicts
+    u_set = set(uuids)
+    for g in list(root.find_all("group")):
+        if len(g.atoms) >= 2 and g.atoms[1].text == group_name:
+            root.children.remove(g)
+            continue
+        mem = g.find("members")
+        if mem is not None and u_set:
+            kept = [a for a in mem.atoms[1:] if a.text not in u_set]
+            if len(kept) != len(mem.atoms[1:]):
+                mem.children = mem.children[:1] + kept
+
+    members_str = " ".join(f'"{u}"' for u in uuids)
+    gnode = _cst.parse(
+        f'(group "{group_name}"\n\t\t(uuid "{_gen_uuid()}")\n\t\t(members {members_str})\n\t)'.encode()
+    ).lists[0]
+    gnode.sep = b"\n\t"
+    emb = root.find("embedded_fonts")
+    idx = root.children.index(emb) if emb is not None else len(root.children)
+    root.children.insert(idx, gnode)
+    _atomic_write(key, _cst.serialize(tree))
+    return {"group_name": group_name, "member_count": len(uuids), "member_uuids": uuids}
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def list_pcb_groups(pcb_path: str = PCB_PATH) -> list[dict]:
+    """List all native KiCad 10 PCB (group ...) containers."""
+    _, root, _ = _open_pcb_cst(pcb_path)
+    out: list[dict] = []
+    for g in root.find_all("group"):
+        u = g.find("uuid")
+        m = g.find("members")
+        out.append(
+            {
+                "name": g.atoms[1].text if len(g.atoms) >= 2 else "",
+                "uuid": u.atoms[1].text if u is not None and len(u.atoms) >= 2 else "",
+                "members": [a.text for a in m.atoms[1:]] if m is not None else [],
+            }
+        )
+    return out
+
+
+@mcp.tool(annotations=_DESTRUCTIVE)
+def remove_pcb_group(group_name: str, pcb_path: str = PCB_PATH) -> dict:
+    """Remove a native KiCad 10 PCB (group ...) container by name."""
+    tree, root, key = _open_pcb_cst(pcb_path)
+    removed = 0
+    for g in list(root.find_all("group")):
+        if len(g.atoms) >= 2 and g.atoms[1].text == group_name:
+            root.children.remove(g)
+            removed += 1
+    if removed:
+        _atomic_write(key, _cst.serialize(tree))
+    return {"group_name": group_name, "removed": removed}
+
+
+@mcp.tool(annotations=_EXPORT)
+def export_odb(
+    pcb_path: str = PCB_PATH,
+    output_dir: str = OUTPUT_DIR,
+    variant: str = "",
+    units: Literal["mm", "in"] = "mm",
+) -> ExportResult:
+    """Export PCB in ODB++ format via KiCad 10 CLI."""
+    _require_kicad_path(pcb_path, "board")
+    out_d = Path(output_dir or Path(pcb_path).parent).resolve()
+    _ensure_dir(out_d, "ODB output directory")
+    suffix = f"-{variant}-odb.zip" if variant else "-odb.zip"
+    out_p = str(out_d / (Path(pcb_path).stem + suffix))
+    cmd = ["pcb", "export", "odb", "--units", units, "--compression", "zip", "--output", out_p]
+    if variant:
+        cmd += ["--variant", variant]
+    cmd.append(pcb_path)
+    res = _run_cli(cmd, check=False)
+    if res.returncode != 0:
+        raise ToolError(res.stderr.strip())
+    meta = _file_meta(out_p)
+    return ExportResult(path=meta["path"], size_bytes=meta["size_bytes"], format="odb")
+
+
+@mcp.tool(annotations=_EXPORT)
+def export_ipcd356(pcb_path: str = PCB_PATH, output_dir: str = OUTPUT_DIR) -> ExportResult:
+    """Export IPC-D-356 bare-board electrical test netlist via KiCad 10 CLI."""
+    _require_kicad_path(pcb_path, "board")
+    out_d = Path(output_dir or Path(pcb_path).parent).resolve()
+    _ensure_dir(out_d, "IPC-D-356 output directory")
+    out_p = str(out_d / (Path(pcb_path).stem + ".d356"))
+    res = _run_cli(["pcb", "export", "ipcd356", "--output", out_p, pcb_path], check=False)
+    if res.returncode != 0:
+        raise ToolError(res.stderr.strip())
+    meta = _file_meta(out_p)
+    return ExportResult(path=meta["path"], size_bytes=meta["size_bytes"], format="ipcd356")
 
 
 def main():

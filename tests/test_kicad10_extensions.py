@@ -466,11 +466,37 @@ def test_run_klc_check_and_ibom_stub_and_kibot(tmp_path: Path):
     assert Path(kb["config_yaml"]).exists()
     assert kb["kibot_bin"].endswith("/kibot")
 
-    # 4. create_pcb creates a valid 6-layer PCB with closed Edge.Cuts outline
+    # 4. create_pcb creates a native KiCad 10 (20260206) 6-layer PCB with closed Edge.Cuts + stackup
     six_pcb = tmp_path / "six_layer.kicad_pcb"
-    cp = pcb.create_pcb(str(six_pcb), width_mm=80.0, height_mm=50.0, copper_layers=6, overwrite=True)
-    assert cp["copper_layers"] == 6 and cp["edge_cuts_segments"] == 4
-    assert six_pcb.exists()
+    cp = pcb.create_pcb(
+        str(six_pcb),
+        width_mm=80.0,
+        height_mm=50.0,
+        copper_layers=6,
+        overwrite=True,
+        aux_origin_x=20.0,
+        aux_origin_y=70.0,
+    )
+    assert cp["copper_layers"] == 6 and cp["edge_cuts_segments"] == 4 and cp["version"] == 20260206
+    pcb_txt = six_pcb.read_text(encoding="utf-8")
+    assert "(version 20260206)" in pcb_txt and "(dielectric_constraints yes)" in pcb_txt
+    assert "(aux_axis_origin 20 70)" in pcb_txt
+
+    # IPC-4761 via attributes + list_pcb_vias + native PCB groups + DRC schematic_parity
+    pcb.add_via(40.0, 40.0, size=0.6, drill=0.3, ipc4761_type="type_vii_filled_capped", pcb_path=str(six_pcb))
+    pcb.add_via(42.0, 40.0, size=0.45, drill=0.2, ipc4761_type="tented", pcb_path=str(six_pcb))
+    vias = pcb.list_pcb_vias(str(six_pcb))
+    assert len(vias) == 2
+    assert any(v["is_type_vii"] for v in vias)
+    assert any(v["annular_ring"] == 0.125 and not v["is_type_vii"] for v in vias)
+    pcb.add_pcb_group("PWR_STAGE", member_uuids=[vias[0]["uuid"]], pcb_path=str(six_pcb))
+    grps = pcb.list_pcb_groups(str(six_pcb))
+    assert len(grps) == 1 and grps[0]["name"] == "PWR_STAGE"
+    pcb.remove_pcb_group("PWR_STAGE", pcb_path=str(six_pcb))
+    assert pcb.list_pcb_groups(str(six_pcb)) == []
+    drc_p = pcb.run_drc(str(six_pcb), output_dir=str(tmp_path), schematic_parity=True, all_track_errors=True)
+    assert drc_p.parity_violations is not None
+    assert not any(v.get("type") == "invalid_outline" for v in drc_p.violations)
 
     # 5. normalize_symbols_klc + sync_schematic_lib_symbols + normalize_footprints_klc
     from mcp_server_kicad import footprint, symbol

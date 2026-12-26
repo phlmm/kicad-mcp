@@ -184,6 +184,10 @@ def find_jar() -> str | None:
     if env_jar and os.path.isabs(env_jar) and Path(env_jar).is_file():
         return env_jar
 
+    local_jar = Path.home() / ".local" / "share" / "freerouting" / "freerouting.jar"
+    if local_jar.is_file():
+        return str(local_jar)
+
     cached = _cached_jar()
     if _is_pinned(cached):
         return str(cached)

@@ -142,6 +142,8 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "check_placement",
             "get_footprint_bounds",
             "validate_board",
+            "list_pcb_vias",
+            "list_pcb_groups",
         ],
         "additive": [
             "place_footprint",
@@ -158,11 +160,15 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "add_thermal_vias",
             "set_net_class",
             "create_pcb",
+            "configure_pcb_stackup",
+            "add_pcb_group",
         ],
         "destructive": [
             "remove_footprint",
             "remove_traces",
             "remove_dangling_tracks",
+            "upgrade_pcb",
+            "remove_pcb_group",
             # `output` is a full file path the caller supplies, unguarded.
             "export_ipc2581",
         ],
@@ -173,6 +179,8 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "export_3d",
             "export_positions",
             "export_interactive_bom",
+            "export_odb",
+            "export_ipcd356",
         ],
     },
     "project": {
