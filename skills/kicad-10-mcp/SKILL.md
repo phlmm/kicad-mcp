@@ -28,12 +28,17 @@ This cloned fork of `mcp-server-kicad` (`GPL-3.0-or-later`, preserving `LICENSE`
 - `add_schematic_group` / `remove_schematic_group` / `list_schematic_groups`: native `(group "<name>" (uuid "...") (members ...))`. Automatically moves UUIDs out of any previous group to avoid KiCad `"Internal Group Data Error"`.
 - `add_schematic_rectangle` / `add_schematic_polyline` / `list_schematic_graphics` / `remove_schematic_graphic`: background dashed/solid frames with translucent RGBA fills, spliced before `(symbol ...)` and `(wire ...)` for correct Z-order.
 - `add_schematic_textbox`: native multi-line bordered/tinted `(text_box ...)`.
-- `add_schematic_table` / `list_schematic_tables`: native KiCad 9/10 `(table (column_count ...) (cells (table_cell ...)))`.
+- `add_schematic_table` / `list_schematic_tables` / `remove_schematic_table`: native KiCad 9/10 `(table (column_count ...) (cells (table_cell ...)))` with custom `border_color` and `border_width`.
+- `list_schematic_texts` / `remove_text` (by `text`, `uuid`, or `text_contains`).
+- `set_title_block` / `get_title_block`: native KiCad `(title_block ...)` with `${VAR}` project variable support.
+- `style_hierarchical_sheet`: native KiCad 10 `(sheet ... (stroke (color ...)) (fill (color ...)))` plus neat `Sheetname`/`Sheetfile` field anchoring.
+- `set_project_text_variables` / `list_project_text_variables`: manage `.kicad_pro` `text_variables`.
+- `upgrade_schematic`: atomic out-of-place `kicad-cli sch upgrade` to native KiCad 10 format (no leftover `.bak` by default).
 
 ### 4. Netclass Directives, Rule Areas & Buses (`schematic.py`)
 - `add_netclass_directive`: native `(netclass_flag ...)` marker with `Netclass` and `Component Class` properties.
 - `add_schematic_rule_area`: native `(rule_area (polyline ...))` with optional attached `(netclass_flag ...)`.
-- `add_bus` / `add_bus_entry` / `add_bus_alias` / `list_bus_aliases`.
+- `add_bus` / `list_buses` / `remove_bus` / `add_bus_entry` / `add_bus_alias` / `list_bus_aliases`.
 
 ### 5. KiCad 10 Design Variants & Variant/Theme CLI Exports (`project.py`, `schematic.py`)
 - `manage_design_variants`: `list`, `add`, `remove`, `rename` variants in `.kicad_pro`.

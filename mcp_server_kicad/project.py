@@ -38,6 +38,7 @@ from mcp_server_kicad._shared import (
     _apply_project_netclass,
     _atomic_write,
     _ensure_dir,
+    _format_sexpr_color,
     _gen_uuid,
     _node_uuid,
     _read_kicad_bytes,
@@ -3756,6 +3757,161 @@ def create_jobset(
     }
     _atomic_write(p, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
     return f"Created jobset with {len(jobs)} job(s) at {p}"
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def style_hierarchical_sheet(
+    sheet_uuid: str,
+    schematic_path: str = SCH_PATH,
+    stroke_width: float = 0.38,
+    stroke_type: Literal["default", "solid", "dash", "dot", "dash_dot", "dash_dot_dot"] = "solid",
+    stroke_color: str = "",
+    fill_color: str = "",
+    sheetname_size: float = 1.50,
+    sheetfile_size: float = 1.15,
+    anchor_fields: bool = True,
+) -> dict:
+    """Style a hierarchical (sheet ...) block natively with KiCad 10 stroke/fill color.
+
+    When anchor_fields=True, places Sheetname neatly above the top-left corner
+    and Sheetfile cleanly beneath the bottom-left corner (+1.8 mm) so Sheetfile
+    never collides with rows below.
+
+    Args:
+        sheet_uuid: UUID of the sheet block (from list_schematic_sheets)
+        schematic_path: Path to parent .kicad_sch file. Optional; omit to use the configured default.
+        stroke_width: Border stroke width in mm (default 0.38)
+        stroke_type: Border line style (default 'solid')
+        stroke_color: Border color ('#RRGGBB', 'rgb(...)', 'rgba(...)')
+        fill_color: Background fill color (e.g. 'rgba(25, 95, 210, 0.06)')
+        sheetname_size: Font size for Sheetname in mm (default 1.50)
+        sheetfile_size: Font size for Sheetfile in mm (default 1.15)
+        anchor_fields: Anchor Sheetname/Sheetfile neatly above/below sheet box
+    """
+    tree, root, *_ = _open_sch_cst(schematic_path)
+    target = _find_sheet_cst(root, sheet_uuid)
+
+    stroke_lines = [
+        f"(stroke\n\t\t(width {_num(stroke_width, SCH_IU_PER_MM)})\n\t\t(type {stroke_type})"
+    ]
+    if stroke_color:
+        stroke_lines.append(f"\n\t\t{_format_sexpr_color(stroke_color)}")
+    stroke_lines.append("\n\t)")
+    new_stroke = _cst.parse("".join(stroke_lines).encode("utf-8")).lists[0]
+    old_stroke = target.find("stroke")
+    if old_stroke is not None:
+        new_stroke.sep = old_stroke.sep
+        target.children[target.children.index(old_stroke)] = new_stroke
+    else:
+        u = target.find("uuid")
+        if u is not None:
+            target.insert_before(u, new_stroke)
+        else:
+            target.append_child(new_stroke, b"\n\t")
+
+    if fill_color:
+        new_fill = _cst.parse(f"(fill\n\t\t{_format_sexpr_color(fill_color)}\n\t)".encode("utf-8")).lists[0]
+        old_fill = target.find("fill")
+        if old_fill is not None:
+            new_fill.sep = old_fill.sep
+            target.children[target.children.index(old_fill)] = new_fill
+        else:
+            u = target.find("uuid")
+            if u is not None:
+                target.insert_before(u, new_fill)
+            else:
+                target.append_child(new_fill, b"\n\t")
+
+    if anchor_fields:
+        at = target.find("at")
+        sz = target.find("size")
+        bx = float(at.atoms[1].text)
+        by = float(at.atoms[2].text)
+        bh = float(sz.atoms[2].text)
+        for pr in target.find_all("property"):
+            pname = pr.atoms[1].text if len(pr.atoms) > 1 else ""
+            if pname not in ("Sheetname", "Sheetfile"):
+                continue
+            if pname == "Sheetname":
+                px, py = bx, by - 1.5
+                fsize = sheetname_size
+                justify = "left bottom"
+                style_tok = "\n\t\t\t\t(bold yes)"
+            else:
+                px, py = bx, by + bh + 1.8
+                fsize = sheetfile_size
+                justify = "left top"
+                style_tok = "\n\t\t\t\t(italic yes)"
+            pat = pr.find("at")
+            if pat is not None and len(pat.atoms) >= 3:
+                pat.atoms[1].set_text(_num(_snap(px, SCH_IU_PER_MM), SCH_IU_PER_MM))
+                pat.atoms[2].set_text(_num(_snap(py, SCH_IU_PER_MM), SCH_IU_PER_MM))
+                if len(pat.atoms) >= 4:
+                    pat.atoms[3].set_text("0")
+            new_eff = _cst.parse(
+                f"(effects\n\t\t\t(font\n\t\t\t\t(size {_num(fsize, SCH_IU_PER_MM)} {_num(fsize, SCH_IU_PER_MM)}){style_tok}\n\t\t\t)\n\t\t\t(justify {justify})\n\t\t)".encode("utf-8")
+            ).lists[0]
+            old_eff = pr.find("effects")
+            if old_eff is not None:
+                new_eff.sep = old_eff.sep
+                pr.children[pr.children.index(old_eff)] = new_eff
+            else:
+                pr.append_child(new_eff, b"\n\t\t")
+
+    _atomic_write(schematic_path, _cst.serialize(tree))
+    return {
+        "sheet_uuid": sheet_uuid,
+        "stroke_color": stroke_color,
+        "fill_color": fill_color,
+        "anchor_fields": anchor_fields,
+    }
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def set_project_text_variables(
+    project_path: str,
+    variables: dict[str, str],
+    merge: bool = True,
+) -> dict:
+    """Set or merge top-level text_variables in a KiCad .kicad_pro project file.
+
+    Args:
+        project_path: Path to .kicad_pro file
+        variables: Mapping of variable name -> string value (e.g. {"PROJECT_REV": "1.0"})
+        merge: If True, merge with existing text_variables; else replace (default True)
+    """
+    pro_file = _require_kicad_path(project_path, "project")
+    try:
+        pro_data = json.loads(pro_file.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+        raise ToolError(f"Failed to read project file: {exc}") from exc
+    tv = dict(pro_data.get("text_variables") or {}) if merge else {}
+    for k, v in variables.items():
+        if v == "":
+            tv.pop(k, None)
+        else:
+            tv[str(k)] = str(v)
+    pro_data["text_variables"] = tv
+    _atomic_write(
+        pro_file,
+        (json.dumps(pro_data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+    )
+    return {"project_path": str(pro_file), "text_variables": tv}
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def list_project_text_variables(project_path: str) -> dict:
+    """List top-level text_variables from a KiCad .kicad_pro project file.
+
+    Args:
+        project_path: Path to .kicad_pro file
+    """
+    pro_file = _require_kicad_path(project_path, "project")
+    try:
+        pro_data = json.loads(pro_file.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+        raise ToolError(f"Failed to read project file: {exc}") from exc
+    return {"project_path": str(pro_file), "text_variables": pro_data.get("text_variables") or {}}
 
 
 # ── Entry point ───────────────────────────────────────────────────

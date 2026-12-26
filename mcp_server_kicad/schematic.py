@@ -3120,42 +3120,96 @@ def add_text(
     return f"Text '{text}' at ({x}, {y})"
 
 
-@mcp.tool(annotations=_DESTRUCTIVE)
-def remove_text(
-    text: str,
-    x: float | None = None,
-    y: float | None = None,
-    schematic_path: str = SCH_PATH,
-) -> str:
-    """Remove text annotation(s) by content, optionally filtered by position.
-
-    If x and y are provided, only removes texts matching both content AND
-    position (within 0.1mm tolerance). Otherwise removes ALL texts with
-    matching content.
+@mcp.tool(annotations=_READ_ONLY)
+def list_schematic_texts(schematic_path: str = SCH_PATH) -> list[dict]:
+    """List all top-level free (text ...) annotations on a schematic sheet.
 
     Args:
-        text: Text content to match
-        x: Optional X position filter
-        y: Optional Y position filter
         schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
     """
+    _, root, *_ = _open_sch_cst(schematic_path)
+    out = []
+    for node in root.find_all("text"):
+        at = node.find("at")
+        x = float(at.atoms[1].text) if at is not None and len(at.atoms) >= 3 else 0.0
+        y = float(at.atoms[2].text) if at is not None and len(at.atoms) >= 3 else 0.0
+        rot = float(at.atoms[3].text) if at is not None and len(at.atoms) >= 4 else 0.0
+        fs = 1.27
+        eff = node.find("effects")
+        if eff is not None:
+            fn = eff.find("font")
+            sz = fn.find("size") if fn is not None else None
+            if sz is not None and len(sz.atoms) >= 2:
+                try:
+                    fs = float(sz.atoms[1].text)
+                except ValueError:
+                    pass
+        out.append(
+            {
+                "uuid": _node_uuid(node),
+                "text": _node_text(node),
+                "x": x,
+                "y": y,
+                "rotation": rot,
+                "font_size": fs,
+            }
+        )
+    return out
+
+
+@mcp.tool(annotations=_DESTRUCTIVE)
+def remove_text(
+    text: str = "",
+    x: float | None = None,
+    y: float | None = None,
+    uuid: str = "",
+    text_contains: str = "",
+    schematic_path: str = SCH_PATH,
+) -> str:
+    """Remove text annotation(s) by exact content, uuid, or substring.
+
+    If uuid is provided, removes that exact text item. If text_contains is
+    provided, removes all texts containing that substring. Otherwise matches
+    exact text (and optionally x/y within 0.1mm tolerance).
+
+    Args:
+        text: Exact text content to match
+        x: Optional X position filter
+        y: Optional Y position filter
+        uuid: Optional exact UUID of text node to remove
+        text_contains: Optional substring filter
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    if not text and not uuid and not text_contains:
+        raise ToolError("Provide 'text', 'uuid', or 'text_contains'.")
     tree, root, *_ = _open_sch_cst(schematic_path)
     tol = 0.1
     matched = []
     for node in root.find_all("text"):
-        if _node_text(node) != text:
-            continue
+        if uuid:
+            if _node_uuid(node) != uuid:
+                continue
+        elif text_contains:
+            if text_contains not in _node_text(node):
+                continue
+        else:
+            if _node_text(node) != text:
+                continue
         if x is not None and y is not None:
             nx, ny = _node_xy(node)
             if not (abs(nx - x) < tol and abs(ny - y) < tol):
                 continue
         matched.append(node)
     if not matched:
-        raise ToolError(f"Text '{text}' not found.")
+        label = uuid or text_contains or text
+        raise ToolError(f"Text '{label}' not found.")
+    gone = {_node_uuid(n) for n in matched}
     for node in matched:
         root.remove_child(node)
+    _leave_groups(root, gone)
     _atomic_write(schematic_path, _cst.serialize(tree))
-    return f"Removed {len(matched)} text(s) '{text}'."
+    label = uuid or text_contains or text
+    return f"Removed {len(matched)} text(s) '{label}'."
 
 
 # ---------------------------------------------------------------------------
@@ -4786,6 +4840,8 @@ def add_schematic_table(
     row_height: float = 5.08,
     font_size: float = 1.27,
     header_fill_color: str = "",
+    border_color: str = "#4A5568",
+    border_width: float = 0.18,
     schematic_path: str = SCH_PATH,
 ) -> dict:
     """Add a native KiCad 9/10 (table (column_count ...) (cells (table_cell ...))).
@@ -4798,6 +4854,8 @@ def add_schematic_table(
         row_height: Row height in mm (default 5.08)
         font_size: Cell font size in mm (default 1.27)
         header_fill_color: Optional header row fill color
+        border_color: Optional border/separator color (default "#4A5568" slate)
+        border_width: Border/separator stroke width in mm (default 0.18)
         schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
     """
     if not rows or not rows[0]:
@@ -4813,6 +4871,8 @@ def add_schematic_table(
     cw_txt = " ".join(_num(_snap(w, SCH_IU_PER_MM), SCH_IU_PER_MM) for w in widths)
     rh_txt = " ".join(_num(rh, SCH_IU_PER_MM) for _ in rows)
     fs_txt = _num(font_size, SCH_IU_PER_MM)
+    bw_txt = _num(border_width, SCH_IU_PER_MM)
+    bcol_s = f"\n\t\t\t\t{_format_sexpr_color(border_color)}" if border_color else ""
 
     cell_nodes: list[str] = []
     cy = sy
@@ -4849,8 +4909,8 @@ def add_schematic_table(
     tbl_txt = (
         f"(table\n"
         f"\t\t(column_count {col_count})\n"
-        f"\t\t(border\n\t\t\t(external yes)\n\t\t\t(header yes)\n\t\t\t(stroke\n\t\t\t\t(width 0)\n\t\t\t\t(type solid)\n\t\t\t)\n\t\t)\n"
-        f"\t\t(separators\n\t\t\t(rows yes)\n\t\t\t(cols yes)\n\t\t\t(stroke\n\t\t\t\t(width 0)\n\t\t\t\t(type solid)\n\t\t\t)\n\t\t)\n"
+        f"\t\t(border\n\t\t\t(external yes)\n\t\t\t(header yes)\n\t\t\t(stroke\n\t\t\t\t(width {bw_txt})\n\t\t\t\t(type solid){bcol_s}\n\t\t\t)\n\t\t)\n"
+        f"\t\t(separators\n\t\t\t(rows yes)\n\t\t\t(cols yes)\n\t\t\t(stroke\n\t\t\t\t(width {bw_txt})\n\t\t\t\t(type solid){bcol_s}\n\t\t\t)\n\t\t)\n"
         f"\t\t(column_widths {cw_txt})\n"
         f"\t\t(row_heights {rh_txt})\n"
         f"\t\t(cells\n" + "\n".join(cell_nodes) + "\n\t\t)\n\t)"
@@ -5184,6 +5244,243 @@ def set_component_variant(
         raise ToolError(f"No (instances (project ... (path ...))) found on {reference}.")
     _atomic_write(schematic_path, _cst.serialize(tree))
     return f"Set variant '{variant_name}' on {reference} ({updated} instance path(s))"
+
+
+@mcp.tool(annotations=_DESTRUCTIVE)
+def remove_schematic_table(
+    index: int | None = None,
+    all_tables: bool = False,
+    schematic_path: str = SCH_PATH,
+) -> str:
+    """Remove one or all native KiCad 9/10 (table ...) elements from a schematic.
+
+    Args:
+        index: Zero-based table index to remove (ignored when all_tables=True)
+        all_tables: If True, remove all tables on the sheet
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    if not all_tables and index is None:
+        raise ToolError("Provide 'index' or set all_tables=True.")
+    tree, root, *_ = _open_sch_cst(schematic_path)
+    tables = list(root.find_all("table"))
+    if not tables:
+        return "Removed 0 schematic table(s)"
+    if all_tables:
+        for t in tables:
+            root.remove_child(t)
+        _atomic_write(schematic_path, _cst.serialize(tree))
+        return f"Removed {len(tables)} schematic table(s)"
+    assert index is not None
+    if index < 0 or index >= len(tables):
+        raise ToolError(f"Table index {index} out of range (0..{len(tables) - 1}).")
+    root.remove_child(tables[index])
+    _atomic_write(schematic_path, _cst.serialize(tree))
+    return f"Removed 1 schematic table (index={index})"
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def list_buses(schematic_path: str = SCH_PATH) -> list[dict]:
+    """List all native KiCad (bus ...) segments on a schematic sheet.
+
+    Args:
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    _, root, *_ = _open_sch_cst(schematic_path)
+    out = []
+    for node in root.find_all("bus"):
+        xys = _line_xys(node)
+        if xys is None or len(xys) < 2:
+            continue
+        out.append(
+            {
+                "uuid": _node_uuid(node),
+                "x1": float(xys[0].atoms[1].text),
+                "y1": float(xys[0].atoms[2].text),
+                "x2": float(xys[1].atoms[1].text),
+                "y2": float(xys[1].atoms[2].text),
+            }
+        )
+    return out
+
+
+@mcp.tool(annotations=_DESTRUCTIVE)
+def remove_bus(uuid: str = "", all_buses: bool = False, schematic_path: str = SCH_PATH) -> str:
+    """Remove native KiCad (bus ...) segment(s) by UUID or remove all buses.
+
+    Args:
+        uuid: Exact UUID of bus segment to remove
+        all_buses: If True, remove all bus segments on the sheet
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    if not uuid and not all_buses:
+        raise ToolError("Provide 'uuid' or set all_buses=True.")
+    tree, root, *_ = _open_sch_cst(schematic_path)
+    buses = list(root.find_all("bus"))
+    matched = buses if all_buses else [b for b in buses if _node_uuid(b) == uuid]
+    if not matched:
+        raise ToolError("No matching bus segment found.")
+    gone = {_node_uuid(b) for b in matched}
+    for b in matched:
+        root.remove_child(b)
+    _leave_groups(root, gone)
+    _atomic_write(schematic_path, _cst.serialize(tree))
+    return f"Removed {len(matched)} bus segment(s)"
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def set_title_block(
+    title: str = "",
+    date: str = "",
+    rev: str = "",
+    company: str = "",
+    comments: dict[str, str] | None = None,
+    clear_missing: bool = False,
+    schematic_path: str = SCH_PATH,
+) -> dict:
+    """Create or update the native KiCad (title_block ...) on a schematic sheet.
+
+    Supports KiCad project text variables such as '${PROJECT_REV}' and '${ISSUE_DATE}'.
+
+    Args:
+        title: Document title
+        date: Issue date string
+        rev: Revision string
+        company: Company or project organization
+        comments: Optional dict mapping comment slot '1'..'9' to text
+        clear_missing: If True, replace entire title_block instead of merging
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    tree, root, *_ = _open_sch_cst(schematic_path)
+    existing = root.find("title_block")
+    cur_fields: dict[str, str] = {}
+    cur_comments: dict[int, str] = {}
+    if existing is not None and not clear_missing:
+        for key in ("title", "date", "rev", "company"):
+            kn = existing.find(key)
+            if kn is not None and len(kn.atoms) > 1:
+                cur_fields[key] = kn.atoms[1].text
+        for cn in existing.find_all("comment"):
+            if len(cn.atoms) >= 3:
+                try:
+                    cur_comments[int(cn.atoms[1].text)] = cn.atoms[2].text
+                except ValueError:
+                    pass
+
+    for key, val in (("title", title), ("date", date), ("rev", rev), ("company", company)):
+        if val != "":
+            cur_fields[key] = val
+    for ck, cv in (comments or {}).items():
+        slot = int(ck)
+        if not 1 <= slot <= 9:
+            raise ToolError(f"title_block comment slot must be 1..9, got {slot}.")
+        if cv == "":
+            cur_comments.pop(slot, None)
+        else:
+            cur_comments[slot] = cv
+
+    def _esc(s: str) -> str:
+        return s.replace("\\", "\\\\").replace('"', '\\"')
+
+    lines = ["(title_block"]
+    for key in ("title", "date", "rev", "company"):
+        if key in cur_fields:
+            lines.append(f'\t\t({key} "{_esc(cur_fields[key])}")')
+    for slot in sorted(cur_comments):
+        lines.append(f'\t\t(comment {slot} "{_esc(cur_comments[slot])}")')
+    lines.append("\t)")
+    new_tb = _cst.parse("\n".join(lines).encode("utf-8")).lists[0]
+
+    if existing is not None:
+        new_tb.sep = existing.sep
+        root.children[root.children.index(existing)] = new_tb
+    else:
+        anchor = root.find("paper") or root.find("uuid")
+        if anchor is not None:
+            root.insert_after(anchor, new_tb)
+        else:
+            root.append_child(new_tb, b"\n\t")
+
+    _atomic_write(schematic_path, _cst.serialize(tree))
+    return {
+        "title": cur_fields.get("title", ""),
+        "date": cur_fields.get("date", ""),
+        "rev": cur_fields.get("rev", ""),
+        "company": cur_fields.get("company", ""),
+        "comments": {str(k): v for k, v in sorted(cur_comments.items())},
+    }
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def get_title_block(schematic_path: str = SCH_PATH) -> dict:
+    """Read the native KiCad (title_block ...) fields from a schematic sheet.
+
+    Args:
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    _, root, *_ = _open_sch_cst(schematic_path)
+    tb = root.find("title_block")
+    out: dict = {"title": "", "date": "", "rev": "", "company": "", "comments": {}}
+    if tb is None:
+        return out
+    for key in ("title", "date", "rev", "company"):
+        kn = tb.find(key)
+        if kn is not None and len(kn.atoms) > 1:
+            out[key] = kn.atoms[1].text
+    for cn in tb.find_all("comment"):
+        if len(cn.atoms) >= 3:
+            out["comments"][cn.atoms[1].text] = cn.atoms[2].text
+    return out
+
+
+@mcp.tool(annotations=_DESTRUCTIVE)
+def upgrade_schematic(
+    schematic_path: str = SCH_PATH,
+    force: bool = True,
+    create_backup: bool = False,
+) -> dict:
+    """Upgrade a single .kicad_sch file out-of-place via `kicad-cli sch upgrade`.
+
+    Writes to a private scratch copy first and atomically replaces the target
+    only when kicad-cli succeeds. Upgrades legacy KiCad 6/8/9 files to native
+    KiCad 10 format (removing legacy root symbol_instances and property ids).
+
+    Args:
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+        force: Pass --force to resave regardless of current version (default True)
+        create_backup: Write sibling .bak file before replacing (default False)
+    """
+    src = _require_kicad_path(schematic_path, "schematic")
+    raw_before = src.read_bytes()
+    before_root = _cst.parse(raw_before).lists[0]
+    before_ver = int(_connectivity._child_text(before_root, "version", "0") or 0)
+
+    if create_backup:
+        _atomic_write(src.with_name(src.name + ".bak"), raw_before, like=src)
+
+    with tempfile.TemporaryDirectory(prefix="kicad_sch_upg_") as td:
+        scratch = Path(td) / src.name
+        _atomic_write(scratch, raw_before)
+        cmd = ["sch", "upgrade"]
+        if force:
+            cmd.append("--force")
+        cmd.append(str(scratch))
+        res = _run_cli(cmd, check=False)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip()
+            raise ToolError(f"kicad-cli sch upgrade failed on {src.name}: {detail}")
+        raw_after = scratch.read_bytes()
+
+    after_root = _cst.parse(raw_after).lists[0]
+    after_ver = int(_connectivity._child_text(after_root, "version", "0") or 0)
+    changed = raw_after != raw_before
+    if changed:
+        _atomic_write(src, raw_after, like=src)
+    return {
+        "schematic_path": str(src),
+        "upgraded": changed,
+        "before_version": before_ver,
+        "after_version": after_ver,
+    }
 
 
 # ── Entry point ───────────────────────────────────────────────────

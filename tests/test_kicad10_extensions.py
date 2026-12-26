@@ -308,3 +308,94 @@ def test_symbol_v10_csv_design_block_dru_jobset_and_ipc(tmp_path: Path):
 
     status = ipc.get_kicad_ipc_status()
     assert "connected" in status and "headless_mode" in status
+
+
+def test_title_block_text_vars_sheet_style_upgrade_and_crud(tmp_path: Path):
+    pro, root, sub = _create_subsheet_project(tmp_path)
+
+    # Project text variables
+    project.set_project_text_variables(
+        str(pro),
+        {"PROJECT_REV": "1.0", "ISSUE_DATE": "2026-12-26", "EDITION_SPEC": "0-28V nom (30V max)"},
+    )
+    tv = project.list_project_text_variables(str(pro))["text_variables"]
+    assert tv["PROJECT_REV"] == "1.0"
+    assert tv["EDITION_SPEC"] == "0-28V nom (30V max)"
+
+    # Native title_block using text variables
+    tb = schematic.set_title_block(
+        title="Demo ${EDITION_SPEC}",
+        date="${ISSUE_DATE}",
+        rev="${PROJECT_REV}",
+        company="PulseSMU",
+        comments={"1": "License: CERN-OHL-S-2.0 OR Commercial"},
+        schematic_path=str(root),
+    )
+    assert tb["title"] == "Demo ${EDITION_SPEC}"
+    assert schematic.get_title_block(str(root))["comments"]["1"] == "License: CERN-OHL-S-2.0 OR Commercial"
+
+    # list_schematic_texts + remove_text by uuid / substring
+    schematic.add_text("LEGACY | 7-bit ASCII", 20, 20, schematic_path=str(root))
+    schematic.add_text("Keep me", 20, 30, schematic_path=str(root))
+    txts = schematic.list_schematic_texts(str(root))
+    assert len(txts) == 2
+    schematic.remove_text(text_contains="7-bit ASCII", schematic_path=str(root))
+    txts_after = schematic.list_schematic_texts(str(root))
+    assert len(txts_after) == 1 and txts_after[0]["text"] == "Keep me"
+    schematic.remove_text(uuid=txts_after[0]["uuid"], schematic_path=str(root))
+    assert schematic.list_schematic_texts(str(root)) == []
+
+    # list_buses + remove_bus
+    bus = schematic.add_bus(20, 50, 40, 50, schematic_path=str(root))
+    assert len(schematic.list_buses(str(root))) == 1
+    schematic.remove_bus(uuid=bus["uuid"], schematic_path=str(root))
+    assert schematic.list_buses(str(root)) == []
+
+    # add_schematic_table border_color + remove_schematic_table
+    schematic.add_schematic_table(
+        rows=[["ColA", "ColB"], ["1", "2"]],
+        x=20,
+        y=80,
+        border_color="#4A5568",
+        border_width=0.18,
+        schematic_path=str(root),
+    )
+    assert len(schematic.list_schematic_tables(str(root))) == 1
+    schematic.remove_schematic_table(all_tables=True, schematic_path=str(root))
+    assert schematic.list_schematic_tables(str(root)) == []
+
+    # style_hierarchical_sheet native stroke & fill color
+    sheets = project.list_hierarchy(str(root))
+    sheet_list = schematic.list_schematic_sheets(str(root))
+    assert len(sheet_list) == 1
+    project.style_hierarchical_sheet(
+        sheet_uuid=sheet_list[0].uuid,
+        schematic_path=str(root),
+        stroke_width=0.38,
+        stroke_type="solid",
+        stroke_color="#195FD2",
+        fill_color="rgba(25, 95, 210, 0.06)",
+        anchor_fields=True,
+    )
+    out_svg = tmp_path / "svg_styled"
+    out_svg.mkdir()
+    _cli_ok(["sch", "export", "svg", "--output", str(out_svg), str(root)])
+    svg_txt = (out_svg / "demo.svg").read_text(encoding="utf-8")
+    assert "#195FD2" in svg_txt.upper()
+    assert "0-28V nom (30V max)" in svg_txt
+    assert sheets is not None
+
+    # upgrade_schematic out-of-place to KiCad 10 (version 20260306) & strips legacy symbol_instances
+    raw_root = root.read_text(encoding="utf-8")
+    injected = raw_root[:-2] + '\n\t(symbol_instances\n\t\t(path "/deadbeef" (reference "R99") (unit 1) (value "1k") (footprint ""))\n\t)\n)\n'
+    root.write_text(injected, encoding="utf-8")
+    upg = schematic.upgrade_schematic(str(root), force=True, create_backup=False)
+    assert upg["upgraded"] is True
+    assert upg["after_version"] >= 20260101
+    after_txt = root.read_text(encoding="utf-8")
+    assert "(symbol_instances" not in after_txt
+    assert not root.with_name(root.name + ".bak").exists()
+    # Child sheet stays untouched when upgrading single root file
+    assert sub.exists()
+    upg_sub = schematic.upgrade_schematic(str(sub), force=True, create_backup=False)
+    assert upg_sub["after_version"] >= 20260101

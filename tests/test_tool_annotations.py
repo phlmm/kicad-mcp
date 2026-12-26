@@ -66,6 +66,9 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "list_schematic_graphics",
             "list_schematic_tables",
             "list_bus_aliases",
+            "list_schematic_texts",
+            "list_buses",
+            "get_title_block",
         ],
         "additive": [
             "place_component",
@@ -99,6 +102,7 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "add_bus_entry",
             "add_bus_alias",
             "set_component_variant",
+            "set_title_block",
         ],
         "destructive": [
             "remove_component",
@@ -112,6 +116,9 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "repair_schematic_instances",
             "remove_schematic_group",
             "remove_schematic_graphic",
+            "remove_schematic_table",
+            "remove_bus",
+            "upgrade_schematic",
         ],
         "export": [
             "run_erc",
@@ -177,6 +184,7 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "get_version",
             "list_project_netclasses",
             "list_custom_drc_rules",
+            "list_project_text_variables",
         ],
         "additive": [
             "create_project",
@@ -190,6 +198,8 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "place_design_block",
             "add_custom_drc_rule",
             "create_jobset",
+            "style_hierarchical_sheet",
+            "set_project_text_variables",
         ],
         "destructive": [
             "remove_hierarchical_sheet",

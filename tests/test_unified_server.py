@@ -43,8 +43,8 @@ class TestUnifiedServer:
         assert "run_erc" in registered
         assert "run_drc" in registered
         assert "export_gerbers" in registered
-        # Total tool count (109 upstream + 34 KiCad 10 native extensions)
-        assert len(registered) == 143, f"Expected 143 tools, got {len(registered)}: {registered}"
+        # Total tool count (109 upstream + 44 KiCad 10 native extensions)
+        assert len(registered) == 153, f"Expected 153 tools, got {len(registered)}: {registered}"
 
     def test_runtime_imports_no_kiutils(self):
         """kiutils is a test-only dependency since slice 18, so an import of
