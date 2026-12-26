@@ -656,5 +656,117 @@ def test_delete_custom_dnp_property_unshadows_variant_bom(tmp_path: Path):
     assert len(rows_foss) == 0
 
 
+def test_m5_batch_move_circle_rules_and_silkscreen(tmp_path: Path):
+    from mcp_server_kicad import pcb
+
+    project.create_project(str(tmp_path), "m5test")
+    pro = tmp_path / "m5test.kicad_pro"
+    r_res = project.set_project_board_design_rules(
+        str(pro),
+        min_through_hole_diameter=0.20,
+        min_via_diameter=0.45,
+        min_track_width=0.10,
+        min_clearance=0.10,
+    )
+    assert r_res["rules"]["min_through_hole_diameter"] == 0.20
+
+    pcb_p = tmp_path / "m5test.kicad_pcb"
+    pcb.create_pcb(str(pcb_p), width_mm=60.0, height_mm=40.0, origin_x=10.0, origin_y=10.0, copper_layers=6, overwrite=True)
+    pcb.add_pcb_circle(15.0, 15.0, 1.6, layer="Edge.Cuts", width=0.05, pcb_path=str(pcb_p))
+    assert "gr_circle" in pcb_p.read_text(encoding="utf-8")
+
+    # Place two stock footprints via minimal injected library
+    pretty = tmp_path / "T.pretty"
+    pretty.mkdir()
+    (pretty / "R0402.kicad_mod").write_text(
+        '(footprint "R0402" (version 20240108) (generator "t") (layer "F.Cu")\n'
+        '  (property "Reference" "REF**" (at 0 -1.2 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))\n'
+        '  (property "Value" "R" (at 0 1.2 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))\n'
+        '  (fp_line (start -0.5 -0.25) (end 0.5 -0.25) (stroke (width 0.12) (type solid)) (layer "F.SilkS"))\n'
+        '  (pad "1" smd roundrect (at -0.5 0) (size 0.6 0.6) (layers "F.Cu" "F.Mask" "F.Paste") (roundrect_rratio 0.25))\n'
+        '  (pad "2" smd roundrect (at 0.5 0) (size 0.6 0.6) (layers "F.Cu" "F.Mask" "F.Paste") (roundrect_rratio 0.25))\n'
+        ')\n',
+        encoding="utf-8",
+    )
+    pcb.place_footprint("R1", "10k", 25.0, 25.0, library=str(pretty), footprint="R0402", pcb_path=str(pcb_p))
+    pcb.place_footprint("R2", "20k", 28.0, 25.0, library=str(pretty), footprint="R0402", pcb_path=str(pcb_p))
+
+    bm = pcb.batch_move_footprints(
+        [
+            {"reference": "R1", "x": 30.0, "y": 25.0, "rotation": 90.0, "layer": "F.Cu"},
+            {"reference": "R2", "x": 35.0, "y": 25.0, "rotation": 0.0, "layer": "B.Cu"},
+        ],
+        pcb_path=str(pcb_p),
+    )
+    assert bm["moved_count"] == 2
+    ns = pcb.normalize_pcb_silkscreen_and_fields(str(pcb_p))
+    assert ns["refs_updated"] == 2
+    assert ns["trimmed_silk_items"] >= 1
+    drc = pcb.run_drc(str(pcb_p), output_dir=str(tmp_path))
+    silk_v = [v for v in drc.violations if "silk" in str(v.get("type", ""))]
+    assert silk_v == []
+
+    # clear_custom_drc_rules resets .kicad_dru deterministically
+    project.add_custom_drc_rule(
+        str(pro),
+        "tmp_rule",
+        "A.Type == 'Track'",
+        [{"type": "track_width", "min": "0.15mm"}],
+    )
+    assert len(project.list_custom_drc_rules(str(pro))) == 1
+    project.clear_custom_drc_rules(str(pro))
+    assert project.list_custom_drc_rules(str(pro)) == []
+
+    # KiCad 10 unconnected-(...) '/' -> '{slash}' normalization in _netlist_import
+    from mcp_server_kicad import _netlist_import
+
+    xml_p = tmp_path / "slash_net.xml"
+    xml_p.write_text(
+        '<export version="E">'
+        '  <design><tool>Eeschema 10.0.8</tool></design>'
+        '  <components><comp ref="U1"><value>IC</value><footprint>T:R0402</footprint></comp></components>'
+        '  <nets><net code="1" name="unconnected-(U1-ON/OFF-Pad4)"><node ref="U1" pin="1"/></net></nets>'
+        '</export>',
+        encoding="utf-8",
+    )
+    _, nets = _netlist_import.parse_netlist(str(xml_p))
+    assert nets[0]["name"] == "unconnected-(U1-ON{slash}OFF-Pad4)"
+
+    # Multi-unit letter-suffix BOM healing (U26B?,U26B?,U26B? -> U26B, Qty=1)
+    healed_dir = tmp_path / "heal"
+    healed_dir.mkdir()
+    project.create_project(str(healed_dir), "hu")
+    hpro = healed_dir / "hu.kicad_pro"
+    hsch = healed_dir / "hu.kicad_sch"
+    project.manage_design_variants(action="add", name="FOSS", project_path=str(hpro))
+    project.manage_design_variants(action="add", name="PRO", project_path=str(hpro))
+    schematic.place_component("Device:R", "U26B", "10k", 80, 80, schematic_path=str(hsch), project_path=str(hpro))
+    schematic.set_component_property("U26B", "Footprint", "Resistor_SMD:R_0402_1005Metric", schematic_path=str(hsch))
+    schematic.place_component("Device:R", "R501", "1k", 90, 80, schematic_path=str(hsch), project_path=str(hpro))
+    schematic.set_component_property("R501", "Footprint", "Resistor_SMD:R_0402_1005Metric", schematic_path=str(hsch))
+    schematic.set_component_variant("R501", "FOSS", dnp=True, schematic_path=str(hsch))
+    schematic.set_component_variant("R501", "PRO", dnp=False, schematic_path=str(hsch))
+    hbom = schematic.export_bom(
+        schematic_path=str(hsch),
+        output_dir=str(healed_dir / "bom"),
+        variant="PRO",
+        fields="Reference,Value,${QUANTITY}",
+        labels="Refs,Value,Qty",
+        group_by="Value",
+    )
+    assert "U26B?" not in Path(hbom.path).read_text(encoding="utf-8")
+
+    # update_pcb_from_schematic syncs KiCad 10 (variant (name ...) (dnp yes|no)) onto PCB footprints
+    hpcb = healed_dir / "hu.kicad_pcb"
+    pcb.create_pcb(str(hpcb), width_mm=30.0, height_mm=30.0, copper_layers=2, overwrite=True)
+    pcb.update_pcb_from_schematic(schematic_path=str(hsch), pcb_path=str(hpcb), project_path=str(hpro))
+    assert '(variant (name "FOSS") (dnp yes))' in hpcb.read_text(encoding="utf-8")
+    pos_foss = pcb.export_positions(pcb_path=str(hpcb), output_dir=str(healed_dir), variant="FOSS", exclude_dnp=True, smd_only=False)
+    assert "R501" not in Path(pos_foss.path).read_text(encoding="utf-8")
+    pos_pro = pcb.export_positions(pcb_path=str(hpcb), output_dir=str(healed_dir), variant="PRO", exclude_dnp=True, smd_only=False)
+    assert "R501" in Path(pos_pro.path).read_text(encoding="utf-8")
+
+
+
 
 

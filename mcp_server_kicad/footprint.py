@@ -669,6 +669,7 @@ def edit_footprint_pads(
     remove_pads_at: list[dict] | None = None,
     resize_pads: list[dict] | None = None,
     set_pads: list[dict] | None = None,
+    courtyard_bbox: dict | None = None,
 ) -> dict:
     """Edit pads inside a .kicad_mod file via lossless CST without creating .bak files.
 
@@ -678,6 +679,7 @@ def edit_footprint_pads(
         remove_pads_at: List of {"number": str, "x": float, "y": float, "tol": float}
         resize_pads: List of {"numbers": [str], "pad_type": str, "size_x": float, "size_y": float, "drill": float|None}
         set_pads: List of {"number": str, "x": float, "y": float, "size_x": float, "size_y": float}
+        courtyard_bbox: Optional {"x1": float, "y1": float, "x2": float, "y2": float, "width": float} replacing F.CrtYd
     """
     fp_p = Path(footprint_path).resolve()
     orig_bytes = _read_kicad_bytes(str(fp_p), "footprint")
@@ -773,6 +775,28 @@ def edit_footprint_pads(
                 sz.atoms[2].set_text(sy)
             updated_pads_count += 1
 
+    courtyard_updated = False
+    if courtyard_bbox is not None:
+        x1 = _fmt_mm(float(courtyard_bbox["x1"]))
+        y1 = _fmt_mm(float(courtyard_bbox["y1"]))
+        x2 = _fmt_mm(float(courtyard_bbox["x2"]))
+        y2 = _fmt_mm(float(courtyard_bbox["y2"]))
+        w = _fmt_mm(float(courtyard_bbox.get("width", 0.05)))
+        for ch in list(fp.lists):
+            if ch.head in ("fp_line", "fp_rect", "fp_poly"):
+                ln = ch.find("layer")
+                if ln is not None and len(ln.atoms) > 1 and ln.atoms[1].text == "F.CrtYd":
+                    fp.remove_child(ch)
+        rect_node = _cst.parse(
+            f'(fp_rect (start {x1} {y1}) (end {x2} {y2}) (stroke (width {w}) (type solid)) (fill no) (layer "F.CrtYd"))'.encode("utf-8")
+        ).lists[0]
+        first_pad = fp.find("pad")
+        if first_pad is not None:
+            fp.insert_before(first_pad, rect_node)
+        else:
+            fp.append_child(rect_node, b"\n\t")
+        courtyard_updated = True
+
     new_bytes = _cst.serialize(tree)
     if new_bytes != orig_bytes:
         _atomic_write(fp_p, new_bytes)
@@ -783,6 +807,7 @@ def edit_footprint_pads(
         "mirrored_count": mirrored_count,
         "resized_count": resized_count,
         "updated_pads_count": updated_pads_count,
+        "courtyard_updated": courtyard_updated,
         "remaining_pads": len(fp.find_all("pad")),
     }
 

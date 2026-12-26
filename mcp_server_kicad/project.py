@@ -3720,6 +3720,19 @@ def list_custom_drc_rules(dru_or_project_path: str) -> list[dict]:
     return out
 
 
+@mcp.tool(annotations=_DESTRUCTIVE)
+def clear_custom_drc_rules(dru_or_project_path: str) -> str:
+    """Reset a KiCad .kicad_dru file to an empty version-1 header.
+
+    Args:
+        dru_or_project_path: Path to .kicad_dru or sibling .kicad_pro file
+    """
+    dru_path = _resolve_dru_path(dru_or_project_path)
+    _ensure_dir(dru_path.parent, "parent directory")
+    _atomic_write(dru_path, b"(version 1)\n")
+    return f"Cleared custom DRC rules in {dru_path}"
+
+
 @mcp.tool(annotations=_ADDITIVE)
 def create_jobset(
     jobset_path: str,
@@ -4263,6 +4276,78 @@ def run_kibot_preflight(
         "stdout_tail": (proc.stdout or "")[-2000:],
         "stderr_tail": (proc.stderr or "")[-2000:],
     }
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def set_project_board_design_rules(
+    project_path: str,
+    min_through_hole_diameter: float = 0.20,
+    min_via_annular_width: float = 0.10,
+    min_via_diameter: float = 0.45,
+    min_track_width: float = 0.10,
+    min_clearance: float = 0.10,
+    min_hole_to_hole: float = 0.25,
+    min_hole_clearance: float = 0.25,
+    min_copper_edge_clearance: float = 0.30,
+    min_silk_clearance: float = 0.15,
+    min_text_height: float = 0.80,
+    min_text_thickness: float = 0.12,
+    solder_mask_to_copper_clearance: float = 0.0,
+    min_microvia_diameter: float = 0.20,
+    min_microvia_drill: float = 0.10,
+    solder_mask_min_width: float = 0.08,
+) -> dict:
+    """Configure KiCad 10 board.design_settings.rules in a .kicad_pro file atomically.
+
+    Matches Eurocircuits Class 6C / JLCPCB 6L defaults (0.20 mm min drill, 0.45 mm
+    min via diameter, 0.10 mm min track/clearance) so DRC does not raise false
+    drill_out_of_range errors on 0.20 mm BGA/thermal pad holes.
+    """
+    pro_file = _require_kicad_path(project_path, "project")
+    try:
+        pro_data = json.loads(pro_file.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+        raise ToolError(f"Failed to read project file: {exc}") from exc
+
+    board_cfg = pro_data.setdefault("board", {})
+    ds = board_cfg.setdefault("design_settings", {})
+    rules = ds.setdefault("rules", {})
+    updates = {
+        "max_error": rules.get("max_error", 0.005),
+        "min_clearance": float(min_clearance),
+        "min_connection": rules.get("min_connection", 0.0),
+        "min_copper_edge_clearance": float(min_copper_edge_clearance),
+        "min_groove_width": rules.get("min_groove_width", 0.0),
+        "min_hole_clearance": float(min_hole_clearance),
+        "min_hole_to_hole": float(min_hole_to_hole),
+        "min_microvia_diameter": float(min_microvia_diameter),
+        "min_microvia_drill": float(min_microvia_drill),
+        "min_resolved_spokes": rules.get("min_resolved_spokes", 2),
+        "min_silk_clearance": float(min_silk_clearance),
+        "min_text_height": float(min_text_height),
+        "min_text_thickness": float(min_text_thickness),
+        "min_through_hole_diameter": float(min_through_hole_diameter),
+        "min_track_width": float(min_track_width),
+        "min_via_annular_width": float(min_via_annular_width),
+        "min_via_diameter": float(min_via_diameter),
+        "solder_mask_to_copper_clearance": float(solder_mask_to_copper_clearance),
+        "use_height_for_length_calcs": rules.get("use_height_for_length_calcs", True),
+    }
+    rules.update(updates)
+    rsev = ds.setdefault("rule_severities", {})
+    rsev["missing_courtyard"] = "error"
+    if isinstance(rsev.get("ignored_checks"), list):
+        rsev["ignored_checks"] = [c for c in rsev["ignored_checks"] if c != "missing_courtyard"]
+    if isinstance(ds.get("drc_exclusions"), list):
+        ds["drc_exclusions"] = [c for c in ds["drc_exclusions"] if "missing_courtyard" not in str(c)]
+    if solder_mask_min_width is not None:
+        ds.setdefault("defaults", {})
+        ds["solder_mask_min_width"] = float(solder_mask_min_width)
+    _atomic_write(
+        pro_file,
+        (json.dumps(pro_data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+    )
+    return {"project_path": str(pro_file), "rules": updates}
 
 
 # ── Entry point ───────────────────────────────────────────────────

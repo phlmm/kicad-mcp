@@ -4102,6 +4102,76 @@ def export_bom(
         cmd += ["--preset", preset]
     cmd.append(schematic_path)
     _run_cli(cmd)
+    # Heal KiCad 10 multi-unit letter-suffix refs (e.g. U26B -> 'U26B?,U26B?,U26B?')
+    # when the base reference exists in the schematic hierarchy.
+    import csv as _csv
+
+    def _collect_placed_refs(sch_file: Path, seen: set[Path] | None = None) -> set[str]:
+        seen = seen if seen is not None else set()
+        rp = sch_file.resolve()
+        if rp in seen or not rp.is_file():
+            return set()
+        seen.add(rp)
+        refs_found: set[str] = set()
+        try:
+            _, root_node, *_ = _open_sch_cst(str(rp))
+        except Exception:
+            return refs_found
+        for sym in root_node.find_all("symbol"):
+            for prop in sym.find_all("property"):
+                if len(prop.atoms) >= 3 and prop.atoms[1].text == "Reference":
+                    rv = prop.atoms[2].text.strip()
+                    if rv and not rv.startswith("#") and "?" not in rv:
+                        refs_found.add(rv)
+        for sh in root_node.find_all("sheet"):
+            for prop in sh.find_all("property"):
+                if len(prop.atoms) >= 3 and prop.atoms[1].text == "Sheetfile":
+                    refs_found |= _collect_placed_refs(rp.parent / prop.atoms[2].text, seen)
+        return refs_found
+
+    placed_refs = _collect_placed_refs(Path(schematic_path))
+    if placed_refs:
+        with open(out_path, encoding="utf-8", newline="") as f:
+            rows = list(_csv.reader(f))
+        if rows:
+            header = rows[0]
+            ref_idx = next(
+                (i for i, h in enumerate(header) if h.strip().lower() in ("refs", "reference", "references", "designator")),
+                0,
+            )
+            qty_idx = next(
+                (i for i, h in enumerate(header) if h.strip().lower() in ("qty", "quantity", "${quantity}")),
+                None,
+            )
+            changed = False
+            new_rows = [header]
+            for row in rows[1:]:
+                if ref_idx < len(row) and "?" in row[ref_idx]:
+                    toks = [t.strip() for t in row[ref_idx].split(",") if t.strip()]
+                    healed: list[str] = []
+                    seen_tok: set[str] = set()
+                    row_changed = False
+                    for tok in toks:
+                        if tok.endswith("?") and tok not in placed_refs:
+                            stem = tok.rstrip("?")
+                            if stem in placed_refs:
+                                tok = stem
+                                row_changed = True
+                        if tok not in seen_tok:
+                            seen_tok.add(tok)
+                            healed.append(tok)
+                        else:
+                            row_changed = True
+                    if row_changed:
+                        row[ref_idx] = ",".join(healed)
+                        if qty_idx is not None and qty_idx < len(row):
+                            row[qty_idx] = str(len(healed))
+                        changed = True
+                new_rows.append(row)
+            if changed:
+                with open(out_path, "w", encoding="utf-8", newline="") as f:
+                    w = _csv.writer(f, quoting=_csv.QUOTE_ALL)
+                    w.writerows(new_rows)
     meta = _file_meta(out_path)
     with open(out_path, encoding="utf-8") as f:
         lines = f.readlines()

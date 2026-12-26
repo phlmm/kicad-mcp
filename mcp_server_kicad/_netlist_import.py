@@ -103,6 +103,10 @@ def parse_netlist(path: str) -> tuple[list[dict], list[dict]]:
         name = net.get("name") or ""
         if not name:
             continue
+        # KiCad 10 `pcb drc --schematic-parity` escapes '/' as '{slash}' in
+        # auto-generated unconnected-(...) net names derived from pin labels.
+        if pos_files_marked and name.startswith("unconnected-(") and "/" in name:
+            name = name.replace("/", "{slash}")
         nodes = [(n.get("ref") or "", n.get("pin") or "") for n in net.findall("node")]
         nets.append({"name": name, "nodes": nodes})
     return components, nets

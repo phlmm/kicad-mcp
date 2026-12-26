@@ -3501,6 +3501,77 @@ def fill_zones(pcb_path: str = PCB_PATH) -> FillZonesResult:
     return FillZonesResult(zones_filled=filled, status="ok")
 
 
+def _collect_sch_variant_dnp(sch_path: str) -> dict[str, dict[str, bool]]:
+    """Walk schematic + child Sheetfiles to collect {ref: {variant_name: dnp_bool}}."""
+    out: dict[str, dict[str, bool]] = {}
+    seen: set[Path] = set()
+
+    def _walk(fp: Path) -> None:
+        rp = fp.resolve()
+        if rp in seen or not rp.is_file():
+            return
+        seen.add(rp)
+        try:
+            tree = _cst.parse(rp.read_bytes())
+        except Exception:
+            return
+        root = tree.lists[0] if tree.lists else None
+        if root is None or root.head != "kicad_sch":
+            return
+        for sym in root.find_all("symbol"):
+            ref = ""
+            for prop in sym.find_all("property"):
+                if len(prop.atoms) >= 3 and prop.atoms[1].text == "Reference":
+                    ref = prop.atoms[2].text.strip()
+                    break
+            if not ref or ref.startswith("#"):
+                continue
+            inst = sym.find("instances")
+            if inst is None:
+                continue
+            for proj in inst.find_all("project"):
+                for pnode in proj.find_all("path"):
+                    for vnode in pnode.find_all("variant"):
+                        nm = vnode.find("name")
+                        vname = nm.atoms[1].text if nm is not None and len(nm.atoms) > 1 else ""
+                        if not vname:
+                            continue
+                        dnode = vnode.find("dnp")
+                        if dnode is not None and len(dnode.atoms) > 1:
+                            out.setdefault(ref, {})[vname] = dnode.atoms[1].text == "yes"
+        for sh in root.find_all("sheet"):
+            for prop in sh.find_all("property"):
+                if len(prop.atoms) >= 3 and prop.atoms[1].text == "Sheetfile":
+                    _walk(rp.parent / prop.atoms[2].text)
+
+    if sch_path:
+        _walk(Path(sch_path))
+    return out
+
+
+def _sync_fp_variants(fp, var_map: dict[str, bool]) -> bool:
+    """Sync KiCad 10 (variant (name ...) (dnp yes|no)) children on a PCB footprint."""
+    changed = False
+    existing = list(fp.find_all("variant"))
+    for ex in existing:
+        fp.remove_child(ex)
+        changed = True
+    if not var_map:
+        return changed
+    anchor = fp.find("attr") or fp.find("path") or fp.find("layer")
+    for vname in sorted(var_map):
+        dnp_txt = "yes" if var_map[vname] else "no"
+        v_esc = vname.replace("\\", "\\\\").replace('"', '\\"')
+        vnode = _cst.parse(f'(variant (name "{v_esc}") (dnp {dnp_txt}))'.encode("utf-8")).lists[0]
+        if anchor is not None:
+            fp.insert_after(anchor, vnode, sep=b"\n\t\t")
+            anchor = vnode
+        else:
+            fp.append_child(vnode, b"\n\t\t")
+        changed = True
+    return changed
+
+
 @mcp.tool(annotations=_ADDITIVE)
 def update_pcb_from_schematic(
     schematic_path: str = SCH_PATH,
@@ -3638,6 +3709,7 @@ def update_pcb_from_schematic(
             _fp_search_dirs(schematic_path, pcb_file),
             delete_stale,
             _project_dir(pcb_file, sch_target, project_path),
+            variant_dnp_map=_collect_sch_variant_dnp(sch_target),
         )
     return UpdatePcbResult(**summary)
 
@@ -4637,6 +4709,7 @@ def _apply_netlist_cst(
     lib_dirs: list[str],
     delete_stale: bool = False,
     project_dir: Path | None = None,
+    variant_dnp_map: dict[str, dict[str, bool]] | None = None,
 ) -> dict:
     """Apply a parsed netlist to a board through the substrate. Returns a summary.
 
@@ -4749,6 +4822,14 @@ def _apply_netlist_cst(
         _splice_after(root, node, ("footprint",), _PCB_TAIL_HEADS)
         by_ref[ref] = node
         summary["added"].append(ref)
+
+    # --- Sync KiCad 10 native footprint (variant (name ...) (dnp yes|no)) flags ---
+    if version > _NUMERIC_NET_VERSION_MAX and variant_dnp_map is not None:
+        for ref, fp in by_ref.items():
+            if ref in netlist_refs:
+                vmap = variant_dnp_map.get(ref, {})
+                if _sync_fp_variants(fp, vmap) and ref not in summary["added"] and ref not in summary["fields_updated"]:
+                    summary["fields_updated"].append(ref)
 
     # --- Nets: declare-only, so existing numbers never move under live tracks ---
     summary["nets_added"] = _ensure_net_rows(root, [n["name"] for n in nets])
@@ -6428,6 +6509,548 @@ def remove_pcb_group(group_name: str, pcb_path: str = PCB_PATH) -> dict:
     if removed:
         _atomic_write(key, _cst.serialize(tree))
     return {"group_name": group_name, "removed": removed}
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def batch_move_footprints(
+    moves: list[dict],
+    pcb_path: str = PCB_PATH,
+) -> dict:
+    """Move, rotate, and/or flip many footprints in a single CST parse & atomic write.
+
+    Each item in *moves* is a dict with required keys ``reference``, ``x``, ``y`` and
+    optional keys ``rotation`` (float | None) and ``layer`` (``"F.Cu"`` | ``"B.Cu"`` | ``""``).
+    """
+    if not moves:
+        return {"moved_count": 0, "warnings": []}
+    tree, root, key = _open_pcb_cst(pcb_path)
+    layers = _board_flip_layers(root)
+    fp_map = {_fp_prop_cst(fp, "Reference"): fp for fp in root.find_all("footprint")}
+
+    # Validate every move before mutating or popping cache
+    resolved = []
+    for m in moves:
+        ref = str(m.get("reference", ""))
+        if ref not in fp_map:
+            raise ToolError(f"Footprint '{ref}' not found.")
+        rot = m.get("rotation")
+        if rot is not None:
+            rot = float(rot)
+            _require_finite_rotation(rot)
+        lyr = str(m.get("layer") or "")
+        if lyr:
+            _resolve_layer_cst(root, lyr, copper_only=True)
+            _require_side(lyr)
+        fp = fp_map[ref]
+        flipping = bool(lyr) and (lyr == "B.Cu") != _fp_is_back(fp)
+        reason = _fp_unsupported(fp, layers, flipping)
+        if reason:
+            raise ToolError(f"{ref} carries {reason}. Nothing was changed.")
+        x = _snap(float(m["x"]), PCB_IU_PER_MM)
+        y = _snap(float(m["y"]), PCB_IU_PER_MM)
+        resolved.append((ref, fp, x, y, rot, flipping))
+
+    _BOARD_CACHE.pop(key, None)
+    for _, fp, x, y, rot, flipping in resolved:
+        _fp_translate(fp, _num(x, PCB_IU_PER_MM), _num(y, PCB_IU_PER_MM), layers.major)
+        if flipping:
+            _fp_flip(fp, layers)
+        if rot is not None:
+            _fp_rotate_to(fp, rot, layers.major)
+    _atomic_write(key, _cst.serialize(tree))
+    return {"moved_count": len(resolved), "warnings": []}
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def add_pcb_circle(
+    cx: float,
+    cy: float,
+    radius: float,
+    layer: str = "Edge.Cuts",
+    width: float = 0.05,
+    pcb_path: str = PCB_PATH,
+) -> str:
+    """Add a graphic circle (e.g. M3 Edge.Cuts mounting hole or silkscreen witness ring)."""
+    if radius <= 0:
+        raise ToolError("Circle radius must be > 0.")
+    cx, cy, radius, width = (_snap(v, PCB_IU_PER_MM) for v in (cx, cy, radius, width))
+    tree, root, key = _open_pcb_cst(pcb_path)
+    _resolve_layer_cst(root, layer)
+    _BOARD_CACHE.pop(key, None)
+    node = _cst.parse(
+        (
+            f"(gr_circle\n\t\t(center {_num(cx, PCB_IU_PER_MM)} {_num(cy, PCB_IU_PER_MM)})"
+            f"\n\t\t(end {_num(cx + radius, PCB_IU_PER_MM)} {_num(cy, PCB_IU_PER_MM)})"
+            f"\n\t\t(stroke\n\t\t\t(width {_num(width, PCB_IU_PER_MM)})\n\t\t\t(type default)\n\t\t)"
+            f'\n\t\t(fill no)\n\t\t(layer "{layer}")\n\t\t(uuid "{_gen_uuid()}")\n\t)'
+        ).encode("utf-8")
+    ).lists[0]
+    _splice_after(root, node, _GRAPHIC_HEADS, _TRACE_AND_TAIL_HEADS)
+    _atomic_write(key, _cst.serialize(tree))
+    return f"Circle at ({cx}, {cy}) r={radius} on {layer}"
+
+
+def _seg_pt_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
+    dx, dy = x2 - x1, y2 - y1
+    l2 = dx * dx + dy * dy
+    if l2 <= 1e-12:
+        return math.hypot(px - x1, py - y1)
+    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
+    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+
+def _boxes_overlap(a: tuple[float, float, float, float], b: tuple[float, float, float, float], pad: float = 0.0) -> bool:
+    return not (a[2] + pad < b[0] or b[2] + pad < a[0] or a[3] + pad < b[1] or b[3] + pad < a[1])
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def normalize_pcb_silkscreen_and_fields(
+    pcb_path: str = PCB_PATH,
+    text_height_mm: float = 0.80,
+    text_thickness_mm: float = 0.15,
+    auto_offset_refs: bool = True,
+    trim_pad_overlapping_fp_silk: bool = True,
+) -> dict:
+    """Enforce DFA-08 silkscreen legibility, <=2 orientations, and zero pad/edge collisions.
+
+    - Moves Value and non-Reference custom properties onto F.Fab/B.Fab (hidden).
+    - Standardizes Reference on F.SilkS/B.SilkS to text_height_mm x text_thickness_mm,
+      oriented strictly at 0 or 90 deg (with mirror on B.SilkS).
+    - Removes internal footprint silkscreen strokes within <0.18 mm of any exposed pad
+      on the same side or <0.35 mm of any Edge.Cuts line/circle.
+    - Repositions Reference designators into clear whitespace outside pads, Edge.Cuts,
+      board gr_text boxes, and other Reference designators.
+    """
+    tree, root, key = _open_pcb_cst(pcb_path)
+    major = _board_major(root)
+    _BOARD_CACHE.pop(key, None)
+
+    def _to_board(fx: float, fy: float, fang: float, lx: float, ly: float) -> tuple[float, float]:
+        return _transform_local_to_board(fx, fy, fang, lx, ly, major=major)
+
+    def _to_local(fx: float, fy: float, fang: float, bx: float, by: float) -> tuple[float, float]:
+        rad = math.radians(fang)
+        dx, dy = bx - fx, by - fy
+        c, s = math.cos(rad), math.sin(rad)
+        return (dx * c - dy * s, dx * s + dy * c)
+
+    # Collect Edge.Cuts line segments & circles plus board-level SilkS graphics
+    edge_segs: list[tuple[float, float, float, float]] = []
+    edge_circles: list[tuple[float, float, float]] = []
+    board_text_boxes: dict[str, list[tuple[float, float, float, float]]] = {"F.SilkS": [], "B.SilkS": []}
+    silk_graphic_boxes: dict[str, list[tuple[float, float, float, float]]] = {"F.SilkS": [], "B.SilkS": []}
+    for ch in root.lists:
+        if ch.head == "gr_line":
+            ln = ch.find("layer")
+            st, en = ch.find("start"), ch.find("end")
+            if ln is not None and st and en:
+                ly = ln.atoms[1].text
+                x1, y1 = float(st.atoms[1].text), float(st.atoms[2].text)
+                x2, y2 = float(en.atoms[1].text), float(en.atoms[2].text)
+                if ly == "Edge.Cuts":
+                    edge_segs.append((x1, y1, x2, y2))
+                elif ly in silk_graphic_boxes:
+                    silk_graphic_boxes[ly].append((min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)))
+        elif ch.head == "gr_rect":
+            ln = ch.find("layer")
+            st, en = ch.find("start"), ch.find("end")
+            if ln is not None and st and en:
+                ly = ln.atoms[1].text
+                x1, y1 = float(st.atoms[1].text), float(st.atoms[2].text)
+                x2, y2 = float(en.atoms[1].text), float(en.atoms[2].text)
+                if ly == "Edge.Cuts":
+                    edge_segs.extend([(x1, y1, x2, y1), (x2, y1, x2, y2), (x2, y2, x1, y2), (x1, y2, x1, y1)])
+                elif ly in silk_graphic_boxes:
+                    silk_graphic_boxes[ly].append((min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)))
+        elif ch.head == "gr_circle":
+            ln = ch.find("layer")
+            cn, en = ch.find("center"), ch.find("end")
+            if ln is not None and cn and en:
+                ly = ln.atoms[1].text
+                cx, cy = float(cn.atoms[1].text), float(cn.atoms[2].text)
+                r = math.hypot(float(en.atoms[1].text) - cx, float(en.atoms[2].text) - cy)
+                if ly == "Edge.Cuts":
+                    edge_circles.append((cx, cy, r))
+                elif ly in silk_graphic_boxes:
+                    silk_graphic_boxes[ly].append((cx - r, cy - r, cx + r, cy + r))
+        elif ch.head == "gr_arc":
+            ln = ch.find("layer")
+            st, md, en = ch.find("start"), ch.find("mid"), ch.find("end")
+            if ln is not None and st and en and ln.atoms[1].text in silk_graphic_boxes:
+                pts = [(float(st.atoms[1].text), float(st.atoms[2].text)), (float(en.atoms[1].text), float(en.atoms[2].text))]
+                if md:
+                    pts.append((float(md.atoms[1].text), float(md.atoms[2].text)))
+                xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+                silk_graphic_boxes[ln.atoms[1].text].append((min(xs), min(ys), max(xs), max(ys)))
+        elif ch.head == "gr_text":
+            ln = ch.find("layer")
+            at = ch.find("at")
+            if ln and at and ln.atoms[1].text in board_text_boxes:
+                sl = ln.atoms[1].text
+                txt = ch.atoms[1].text if len(ch.atoms) > 1 else ""
+                tx, ty = float(at.atoms[1].text), float(at.atoms[2].text)
+                trot = float(at.atoms[3].text) if len(at.atoms) > 3 else 0.0
+                eff = ch.find("effects")
+                fnt = eff.find("font") if eff else None
+                sz = fnt.find("size") if fnt else None
+                th_mm = float(sz.atoms[1].text) if sz and len(sz.atoms) > 1 else text_height_mm
+                span_w = max(1.0, 0.90 * len(txt) * th_mm)
+                span_h = max(1.0, 1.50 * th_mm)
+                hw, hh = (span_h * 0.5, span_w * 0.5) if abs(math.sin(math.radians(trot))) > 0.707 else (span_w * 0.5, span_h * 0.5)
+                board_text_boxes[sl].append((tx - hw, ty - hh, tx + hw, ty + hh))
+
+    # Collect exposed pad bounding boxes per side AND per-footprint courtyard bboxes
+    pad_boxes: dict[str, list[tuple[float, float, float, float]]] = {"F.SilkS": [], "B.SilkS": []}
+    fp_courtyards: list[tuple[int, str, tuple[float, float, float, float]]] = []
+    all_fps = list(root.find_all("footprint"))
+    for fp_idx, fp in enumerate(all_fps):
+        at = fp.find("at")
+        if at is None:
+            continue
+        fx, fy = float(at.atoms[1].text), float(at.atoms[2].text)
+        fang = float(at.atoms[3].text) if len(at.atoms) > 3 else 0.0
+        back_cy = _fp_is_back(fp)
+        cy_silk = "B.SilkS" if back_cy else "F.SilkS"
+        cy_layer = "B.CrtYd" if back_cy else "F.CrtYd"
+        cy_pts: list[tuple[float, float]] = []
+        for ch in fp.lists:
+            if ch.head not in ("fp_line", "fp_rect", "fp_poly"):
+                continue
+            ln = ch.find("layer")
+            if ln is None or ln.atoms[1].text != cy_layer:
+                continue
+            if ch.head in ("fp_line", "fp_rect"):
+                st, en = ch.find("start"), ch.find("end")
+                if st and en:
+                    cy_pts.append(_to_board(fx, fy, fang, float(st.atoms[1].text), float(st.atoms[2].text)))
+                    cy_pts.append(_to_board(fx, fy, fang, float(en.atoms[1].text), float(en.atoms[2].text)))
+            elif ch.head == "fp_poly":
+                pnd = ch.find("pts")
+                if pnd is not None:
+                    for xy in pnd.find_all("xy"):
+                        cy_pts.append(_to_board(fx, fy, fang, float(xy.atoms[1].text), float(xy.atoms[2].text)))
+        if cy_pts:
+            fp_courtyards.append((
+                fp_idx,
+                cy_silk,
+                (
+                    min(q[0] for q in cy_pts),
+                    min(q[1] for q in cy_pts),
+                    max(q[0] for q in cy_pts),
+                    max(q[1] for q in cy_pts),
+                ),
+            ))
+        for pad in fp.find_all("pad"):
+            pat = pad.find("at")
+            psz = pad.find("size")
+            if pat is None or psz is None:
+                continue
+            lyrs = _layer_words(pad.find("layers"))
+            bx, by = _to_board(fx, fy, fang, float(pat.atoms[1].text), float(pat.atoms[2].text))
+            # KiCad stores a pad's (at x y angle) as ABSOLUTE board orientation.
+            pang = float(pat.atoms[3].text) if len(pat.atoms) > 3 else 0.0
+            pw, ph = float(psz.atoms[1].text), float(psz.atoms[2].text)
+            if abs(math.sin(math.radians(pang))) > 0.707:
+                pw, ph = ph, pw
+            box = (bx - pw * 0.5, by - ph * 0.5, bx + pw * 0.5, by + ph * 0.5)
+            has_f = any(w in ("*.Mask", "F.Mask", "*.Cu", "F.Cu") for w in lyrs)
+            has_b = any(w in ("*.Mask", "B.Mask", "*.Cu", "B.Cu") for w in lyrs)
+            if has_f:
+                pad_boxes["F.SilkS"].append(box)
+            if has_b:
+                pad_boxes["B.SilkS"].append(box)
+
+    def _seg_near_edge(x1: float, y1: float, x2: float, y2: float, tol: float) -> bool:
+        b = (min(x1, x2) - tol, min(y1, y2) - tol, max(x1, x2) + tol, max(y1, y2) + tol)
+        for ex1, ey1, ex2, ey2 in edge_segs:
+            if not _boxes_overlap(b, (min(ex1, ex2), min(ey1, ey2), max(ex1, ex2), max(ey1, ey2))):
+                continue
+            # Sample endpoints & midpoint + cross checks
+            for t in (0.0, 0.25, 0.5, 0.75, 1.0):
+                px, py = x1 + t * (x2 - x1), y1 + t * (y2 - y1)
+                if _seg_pt_dist(px, py, ex1, ey1, ex2, ey2) < tol:
+                    return True
+            for px, py in ((ex1, ey1), (ex2, ey2)):
+                if _seg_pt_dist(px, py, x1, y1, x2, y2) < tol:
+                    return True
+        for cx, cy, r in edge_circles:
+            for t in (0.0, 0.5, 1.0):
+                px, py = x1 + t * (x2 - x1), y1 + t * (y2 - y1)
+                if abs(math.hypot(px - cx, py - cy) - r) < tol:
+                    return True
+        return False
+
+    edge_min_x = min((min(s[0], s[2]) for s in edge_segs), default=-1e9)
+    edge_max_x = max((max(s[0], s[2]) for s in edge_segs), default=1e9)
+    edge_min_y = min((min(s[1], s[3]) for s in edge_segs), default=-1e9)
+    edge_max_y = max((max(s[1], s[3]) for s in edge_segs), default=1e9)
+
+    def _box_hits_edge(box: tuple[float, float, float, float], tol: float) -> bool:
+        x1, y1, x2, y2 = box
+        if edge_segs and (
+            x1 < edge_min_x + tol or x2 > edge_max_x - tol
+            or y1 < edge_min_y + tol or y2 > edge_max_y - tol
+        ):
+            return True
+        for ex1, ey1, ex2, ey2 in edge_segs:
+            eb = (min(ex1, ex2), min(ey1, ey2), max(ex1, ex2), max(ey1, ey2))
+            if _boxes_overlap(box, eb, tol):
+                return True
+        for cx, cy, r in edge_circles:
+            nx = max(x1, min(cx, x2))
+            ny = max(y1, min(cy, y2))
+            if math.hypot(nx - cx, ny - cy) <= r + tol:
+                return True
+        return False
+
+    hidden_props = 0
+    trimmed_silk = 0
+    refs_updated = 0
+    placed_ref_boxes: dict[str, list[tuple[float, float, float, float]]] = {"F.SilkS": [], "B.SilkS": []}
+
+    def _set_prop_layer_and_hide(prop, target_layer: str, hide: bool) -> None:
+        ln = prop.find("layer")
+        if ln is None:
+            ln = _cst.parse(f'(layer "{target_layer}")'.encode()).lists[0]
+            prop.insert_after(prop.find("at") or prop.atoms[-1], ln)
+        else:
+            ln.atoms[1].set_text(target_layer)
+        eff = prop.find("effects")
+        if eff is None:
+            eff = _cst.parse(b"(effects (font (size 0.8 0.8) (thickness 0.15)))").lists[0]
+            prop.append_child(eff, b"\n\t\t\t")
+        h_prop = prop.find("hide")
+        h_eff = eff.find("hide")
+        if hide:
+            if h_eff is not None:
+                eff.remove_child(h_eff)
+            if h_prop is None:
+                prop.append_child(_cst.parse(b"(hide yes)").lists[0], b"\n\t\t\t")
+            elif len(h_prop.atoms) > 1:
+                h_prop.atoms[1].set_text("yes")
+        else:
+            if h_prop is not None:
+                prop.remove_child(h_prop)
+            if h_eff is not None:
+                eff.remove_child(h_eff)
+
+    # Pass 1: trim silkscreen strokes near pads/Edge.Cuts and record remaining silk boxes
+    for fp in all_fps:
+        at = fp.find("at")
+        if at is None:
+            continue
+        fx, fy = float(at.atoms[1].text), float(at.atoms[2].text)
+        fang = float(at.atoms[3].text) if len(at.atoms) > 3 else 0.0
+        back = _fp_is_back(fp)
+        silk_lyr = "B.SilkS" if back else "F.SilkS"
+        fab_lyr = "B.Fab" if back else "F.Fab"
+
+        if trim_pad_overlapping_fp_silk:
+            for ch in list(fp.lists):
+                if ch.head not in ("fp_line", "fp_rect", "fp_circle", "fp_arc", "fp_poly"):
+                    continue
+                ln = ch.find("layer")
+                if ln is None or ln.atoms[1].text != silk_lyr:
+                    continue
+                hit = False
+                gboxes: list[tuple[float, float, float, float]] = []
+                if ch.head in ("fp_line", "fp_rect", "fp_arc"):
+                    st, en = ch.find("start"), ch.find("end")
+                    if st and en:
+                        x1, y1 = _to_board(fx, fy, fang, float(st.atoms[1].text), float(st.atoms[2].text))
+                        x2, y2 = _to_board(fx, fy, fang, float(en.atoms[1].text), float(en.atoms[2].text))
+                        if ch.head == "fp_rect":
+                            segs = [(x1, y1, x2, y1), (x2, y1, x2, y2), (x2, y2, x1, y2), (x1, y2, x1, y1)]
+                        elif ch.head == "fp_arc" and ch.find("mid") is not None:
+                            md = ch.find("mid")
+                            xm, ym = _to_board(fx, fy, fang, float(md.atoms[1].text), float(md.atoms[2].text))
+                            segs = [(x1, y1, xm, ym), (xm, ym, x2, y2)]
+                        else:
+                            segs = [(x1, y1, x2, y2)]
+                        for sx1, sy1, sx2, sy2 in segs:
+                            sb = (min(sx1, sx2), min(sy1, sy2), max(sx1, sx2), max(sy1, sy2))
+                            gboxes.append(sb)
+                            if any(_boxes_overlap(sb, pb, 0.35) for pb in pad_boxes[silk_lyr]) or _seg_near_edge(sx1, sy1, sx2, sy2, 0.35):
+                                hit = True
+                                break
+                elif ch.head == "fp_circle":
+                    cn, en = ch.find("center"), ch.find("end")
+                    if cn and en:
+                        cx, cy = _to_board(fx, fy, fang, float(cn.atoms[1].text), float(cn.atoms[2].text))
+                        ex, ey = _to_board(fx, fy, fang, float(en.atoms[1].text), float(en.atoms[2].text))
+                        r = math.hypot(ex - cx, ey - cy)
+                        cb = (cx - r, cy - r, cx + r, cy + r)
+                        gboxes.append(cb)
+                        if any(_boxes_overlap(cb, pb, 0.35) for pb in pad_boxes[silk_lyr]) or _box_hits_edge(cb, 0.35):
+                            hit = True
+                elif ch.head == "fp_poly":
+                    pts = ch.find("pts")
+                    if pts is not None:
+                        bpts = [_to_board(fx, fy, fang, float(p.atoms[1].text), float(p.atoms[2].text)) for p in pts.find_all("xy")]
+                        if bpts:
+                            xs, ys = [q[0] for q in bpts], [q[1] for q in bpts]
+                            pb0 = (min(xs), min(ys), max(xs), max(ys))
+                            gboxes.append(pb0)
+                            if any(_boxes_overlap(pb0, pb, 0.35) for pb in pad_boxes[silk_lyr]) or _box_hits_edge(pb0, 0.35):
+                                hit = True
+                if hit:
+                    fp.remove_child(ch)
+                    trimmed_silk += 1
+                else:
+                    silk_graphic_boxes[silk_lyr].extend(gboxes)
+        else:
+            for ch in fp.lists:
+                if ch.head in ("fp_line", "fp_rect"):
+                    ln = ch.find("layer")
+                    st, en = ch.find("start"), ch.find("end")
+                    if ln and st and en and ln.atoms[1].text == silk_lyr:
+                        x1, y1 = _to_board(fx, fy, fang, float(st.atoms[1].text), float(st.atoms[2].text))
+                        x2, y2 = _to_board(fx, fy, fang, float(en.atoms[1].text), float(en.atoms[2].text))
+                        silk_graphic_boxes[silk_lyr].append((min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)))
+
+    # Pass 2: hide non-Reference fields on Fab and place Reference outside pads, silk strokes, other courtyards, edges, and other refs
+    for fp_idx, fp in enumerate(all_fps):
+        at = fp.find("at")
+        if at is None:
+            continue
+        fx, fy = float(at.atoms[1].text), float(at.atoms[2].text)
+        fang = float(at.atoms[3].text) if len(at.atoms) > 3 else 0.0
+        back = _fp_is_back(fp)
+        silk_lyr = "B.SilkS" if back else "F.SilkS"
+        fab_lyr = "B.Fab" if back else "F.Fab"
+
+        # 2. Hide non-Reference properties & legacy fp_text items on Fab layer; format Reference on SilkS
+        ref_prop = None
+        for prop in fp.find_all("property"):
+            pname = prop.atoms[1].text if len(prop.atoms) > 1 else ""
+            if pname in ("Footprint", "ki_fp_filters"):
+                continue
+            if pname == "Reference":
+                ref_prop = prop
+            else:
+                _set_prop_layer_and_hide(prop, fab_lyr, True)
+                hidden_props += 1
+
+        for ft in fp.find_all("fp_text"):
+            ft_kind = ft.atoms[1].text if len(ft.atoms) > 1 else ""
+            if ft_kind == "reference":
+                if ref_prop is None:
+                    ref_prop = ft
+                else:
+                    _set_prop_layer_and_hide(ft, fab_lyr, True)
+                    hidden_props += 1
+            else:
+                _set_prop_layer_and_hide(ft, fab_lyr, True)
+                hidden_props += 1
+
+        if ref_prop is None:
+            continue
+        _ratom = _text_atom(ref_prop)
+        ref_txt = _ratom.text if _ratom is not None else ""
+        _set_prop_layer_and_hide(ref_prop, silk_lyr, False)
+        eff = ref_prop.find("effects")
+        font = eff.find("font") if eff is not None else None
+        if font is not None:
+            sz = font.find("size")
+            if sz is not None and len(sz.atoms) >= 3:
+                sz.atoms[1].set_text(_num(text_height_mm, PCB_IU_PER_MM))
+                sz.atoms[2].set_text(_num(text_height_mm, PCB_IU_PER_MM))
+            th = font.find("thickness")
+            if th is None:
+                font.append_child(_cst.parse(f"(thickness {_num(text_thickness_mm, PCB_IU_PER_MM)})".encode()).lists[0], b" ")
+            elif len(th.atoms) >= 2:
+                th.atoms[1].set_text(_num(text_thickness_mm, PCB_IU_PER_MM))
+        if eff is not None:
+            _set_justify(eff, ["mirror"] if back else [])
+
+        if auto_offset_refs:
+            # Footprint local pad bbox in board coords
+            fp_pads = []
+            for pad in fp.find_all("pad"):
+                pat, psz = pad.find("at"), pad.find("size")
+                if pat and psz:
+                    pbx, pby = _to_board(fx, fy, fang, float(pat.atoms[1].text), float(pat.atoms[2].text))
+                    pw, ph = float(psz.atoms[1].text), float(psz.atoms[2].text)
+                    pang = float(pat.atoms[3].text) if len(pat.atoms) > 3 else 0.0
+                    if abs(math.sin(math.radians(pang))) > 0.707:
+                        pw, ph = ph, pw
+                    fp_pads.append((pbx - pw * 0.5, pby - ph * 0.5, pbx + pw * 0.5, pby + ph * 0.5))
+            if fp_pads:
+                bx0 = min(b[0] for b in fp_pads)
+                by0 = min(b[1] for b in fp_pads)
+                bx1 = max(b[2] for b in fp_pads)
+                by1 = max(b[3] for b in fp_pads)
+            else:
+                bx0, by0, bx1, by1 = fx - 1.0, fy - 1.0, fx + 1.0, fy + 1.0
+            cx, cy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
+            txt_w = max(2.1, (1.08 * max(len(ref_txt), 2) + 0.75) * text_height_mm)
+            txt_h = 1.85 * text_height_mm
+
+            def _cand_ok(tx: float, ty: float, rot: float) -> tuple[bool, tuple[float, float, float, float]]:
+                hw, hh = (txt_w * 0.5, txt_h * 0.5) if rot == 0 else (txt_h * 0.5, txt_w * 0.5)
+                tb = (tx - hw, ty - hh, tx + hw, ty + hh)
+                if _box_hits_edge(tb, 0.55):
+                    return False, tb
+                if any(_boxes_overlap(tb, pb, 0.55) for pb in pad_boxes[silk_lyr]):
+                    return False, tb
+                if any(_boxes_overlap(tb, gb, 0.45) for gb in silk_graphic_boxes[silk_lyr]):
+                    return False, tb
+                if any(_boxes_overlap(tb, bb, 0.45) for bb in board_text_boxes[silk_lyr]):
+                    return False, tb
+                if any(_boxes_overlap(tb, rb, 0.45) for rb in placed_ref_boxes[silk_lyr]):
+                    return False, tb
+                if any(
+                    oi != fp_idx and osilk == silk_lyr and _boxes_overlap(tb, cb, 0.15)
+                    for oi, osilk, cb in fp_courtyards
+                ):
+                    return False, tb
+                return True, tb
+
+            chosen = None
+            for dist in (0.75, 1.4, 2.2, 3.2, 4.4, 5.8, 7.5, 9.5):
+                for rot in (0.0, 90.0):
+                    hw, hh = (txt_w * 0.5, txt_h * 0.5) if rot == 0 else (txt_h * 0.5, txt_w * 0.5)
+                    cands = [
+                        (cx, by0 - hh - dist),
+                        (cx, by1 + hh + dist),
+                        (bx1 + hw + dist, cy),
+                        (bx0 - hw - dist, cy),
+                        (bx1 + hw + dist, by0 - hh - dist),
+                        (bx0 - hw - dist, by0 - hh - dist),
+                        (bx1 + hw + dist, by1 + hh + dist),
+                        (bx0 - hw - dist, by1 + hh + dist),
+                    ]
+                    for tx, ty in cands:
+                        ok, tb = _cand_ok(tx, ty, rot)
+                        if ok:
+                            chosen = (tx, ty, rot, tb)
+                            break
+                    if chosen:
+                        break
+                if chosen:
+                    break
+            if chosen is not None:
+                tx, ty, rot, tb = chosen
+                lx, ly = _to_local(fx, fy, fang, tx, ty)
+                rat = ref_prop.find("at")
+                if rat is not None:
+                    rat.atoms[1].set_text(_num(_snap(lx, PCB_IU_PER_MM), PCB_IU_PER_MM))
+                    rat.atoms[2].set_text(_num(_snap(ly, PCB_IU_PER_MM), PCB_IU_PER_MM))
+                    _set_at_angle(rat, _angle_text(rot))
+                placed_ref_boxes[silk_lyr].append(tb)
+                refs_updated += 1
+            else:
+                # Hide unplaceable ultra-dense ref on Fab layer rather than causing DRC overlap
+                _set_prop_layer_and_hide(ref_prop, fab_lyr, True)
+                hidden_props += 1
+
+    _atomic_write(key, _cst.serialize(tree))
+    return {
+        "pcb_path": key,
+        "refs_updated": refs_updated,
+        "hidden_props": hidden_props,
+        "trimmed_silk_items": trimmed_silk,
+    }
 
 
 @mcp.tool(annotations=_EXPORT)

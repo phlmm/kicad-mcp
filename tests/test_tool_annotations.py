@@ -162,6 +162,9 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "create_pcb",
             "configure_pcb_stackup",
             "add_pcb_group",
+            "batch_move_footprints",
+            "add_pcb_circle",
+            "normalize_pcb_silkscreen_and_fields",
         ],
         "destructive": [
             "remove_footprint",
@@ -211,6 +214,7 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "create_jobset",
             "style_hierarchical_sheet",
             "set_project_text_variables",
+            "set_project_board_design_rules",
         ],
         "destructive": [
             "remove_hierarchical_sheet",
@@ -222,6 +226,7 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "create_sym_lib_table",
             "duplicate_sheet",
             "flatten_hierarchy",
+            "clear_custom_drc_rules",
         ],
         "export": [
             "export_hierarchical_netlist",
