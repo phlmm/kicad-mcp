@@ -2,7 +2,7 @@
 
 from mcp.server import MCPServer
 
-from mcp_server_kicad import footprint, pcb, project, schematic, symbol
+from mcp_server_kicad import footprint, ipc, pcb, project, schematic, symbol
 from mcp_server_kicad._shared import build_server
 
 mcp = build_server(
@@ -57,7 +57,7 @@ def _copy_tools(source_mcp: MCPServer, target_mcp: MCPServer) -> None:
 
 def main() -> None:
     """Entry point for unified mcp-server-kicad console script."""
-    for mod in [schematic, pcb, symbol, footprint, project]:
+    for mod in [schematic, pcb, symbol, footprint, project, ipc]:
         _copy_tools(mod.mcp, mcp)
     mcp.run(transport="stdio")
 

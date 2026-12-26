@@ -10,9 +10,9 @@ import re
 import tempfile
 from pathlib import Path
 
-from mcp_server_kicad import footprint, pcb, project, schematic, server, symbol
+from mcp_server_kicad import footprint, ipc, pcb, project, schematic, server, symbol
 
-_TOOL_MODULES = [footprint, pcb, project, schematic, symbol]
+_TOOL_MODULES = [footprint, ipc, pcb, project, schematic, symbol]
 
 # The unified server registers no tools of its own until main() runs. It names
 # a dozen entry points in its instructions, so a host that defers tool schemas

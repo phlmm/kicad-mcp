@@ -6,9 +6,9 @@ from pathlib import Path
 from mcp.server import MCPServer
 
 import mcp_server_kicad
-from mcp_server_kicad import footprint, pcb, project, schematic, server, symbol
+from mcp_server_kicad import footprint, ipc, pcb, project, schematic, server, symbol
 
-_MODULES = [schematic, pcb, symbol, footprint, project]
+_MODULES = [schematic, pcb, symbol, footprint, project, ipc]
 
 
 def _build_unified() -> MCPServer:
@@ -43,8 +43,8 @@ class TestUnifiedServer:
         assert "run_erc" in registered
         assert "run_drc" in registered
         assert "export_gerbers" in registered
-        # Total tool count
-        assert len(registered) == 109, f"Expected 109 tools, got {len(registered)}: {registered}"
+        # Total tool count (109 upstream + 34 KiCad 10 native extensions)
+        assert len(registered) == 143, f"Expected 143 tools, got {len(registered)}: {registered}"
 
     def test_runtime_imports_no_kiutils(self):
         """kiutils is a test-only dependency since slice 18, so an import of

@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "kicad-mcp": {
+      "command": "/home/filipm/.local/share/kicad-mcp-venv/bin/mcp-server-kicad"
+    }
+  }
+}

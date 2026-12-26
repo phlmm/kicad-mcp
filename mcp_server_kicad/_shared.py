@@ -1,8 +1,10 @@
 """Shared constants and helpers for KiCad MCP servers."""
 
 import errno
+import json
 import math
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -1823,3 +1825,269 @@ def _linearize_arc(
         points.append((px, py))
 
     return points
+
+
+# ---------------------------------------------------------------------------
+# KiCad 10 color, background splice, and project netclass helpers
+# ---------------------------------------------------------------------------
+
+_HEX_COLOR_RE = re.compile(r"^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+_RGB_COLOR_RE = re.compile(
+    r"^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*([0-9]*\.?[0-9]+))?\s*\)$"
+)
+
+
+def _parse_rgba(color: str) -> tuple[int, int, int, float]:
+    """Parse '#RRGGBB', '#RRGGBBAA', 'rgb(r,g,b)', or 'rgba(r,g,b,a)' into (r, g, b, a)."""
+    s = color.strip()
+    m_hex = _HEX_COLOR_RE.match(s)
+    if m_hex:
+        h = m_hex.group(1)
+        r = int(h[0:2], 16)
+        g = int(h[2:4], 16)
+        b = int(h[4:6], 16)
+        a = int(h[6:8], 16) / 255.0 if len(h) == 8 else 1.0
+        return (r, g, b, round(a, 4))
+    m_rgb = _RGB_COLOR_RE.match(s)
+    if m_rgb:
+        r, g, b = int(m_rgb.group(1)), int(m_rgb.group(2)), int(m_rgb.group(3))
+        if not (0 <= r <= 255 and 0 <= g <= 255 and 0 <= b <= 255):
+            raise ToolError(f"RGB channel out of range (0..255) in color '{color}'.")
+        a_str = m_rgb.group(4)
+        a = float(a_str) if a_str is not None else 1.0
+        if not (0.0 <= a <= 1.0):
+            raise ToolError(f"Alpha out of range (0..1) in color '{color}'.")
+        return (r, g, b, round(a, 4))
+    raise ToolError(
+        f"Invalid color '{color}'. Use '#RRGGBB', '#RRGGBBAA', 'rgb(r, g, b)', or 'rgba(r, g, b, a)'."
+    )
+
+
+def _format_rgba_css(color: str) -> str:
+    """Format a color string as KiCad .kicad_pro 'rgba(R, G, B, A.AAA)'."""
+    r, g, b, a = _parse_rgba(color)
+    return f"rgba({r}, {g}, {b}, {a:.3f})"
+
+
+def _format_rgb_css(color: str) -> str:
+    """Format a color string as KiCad .kicad_pro 'rgb(R, G, B)'."""
+    r, g, b, _a = _parse_rgba(color)
+    return f"rgb({r}, {g}, {b})"
+
+
+def _format_sexpr_color(color: str) -> str:
+    """Format a color string as KiCad S-expression '(color R G B A)'."""
+    r, g, b, a = _parse_rgba(color)
+    if a == 1.0:
+        a_text = "1"
+    elif a == 0.0:
+        a_text = "0"
+    else:
+        a_text = f"{a:.4f}".rstrip("0").rstrip(".")
+    return f"(color {r} {g} {b} {a_text})"
+
+
+def _splice_background_node(root, node) -> None:
+    """Insert a background graphic right after (lib_symbols ...), before symbols and wires.
+
+    KiCad renders schematic items in file order, so placing filled background
+    rectangles before (symbol ...), (wire ...), and (text ...) ensures the tint
+    stays behind circuit content rather than painting over it.
+    """
+    existing_bg = [c for c in root.lists if c.head in ("rectangle", "polyline", "circle", "arc")]
+    lib_syms = root.find("lib_symbols")
+    if lib_syms is not None:
+        lib_idx = root.children.index(lib_syms)
+        first_fg_idx = None
+        for idx in range(lib_idx + 1, len(root.children)):
+            ch = root.children[idx]
+            if ch.kind == "list" and ch.head in (
+                "symbol",
+                "wire",
+                "bus",
+                "bus_entry",
+                "junction",
+                "no_connect",
+                "label",
+                "global_label",
+                "hierarchical_label",
+                "netclass_flag",
+                "text",
+                "textbox",
+                "table",
+                "sheet",
+                "sheet_instances",
+                "embedded_fonts",
+            ):
+                first_fg_idx = idx
+                break
+        if existing_bg and (
+            first_fg_idx is None or root.children.index(existing_bg[-1]) < first_fg_idx
+        ):
+            root.insert_after(existing_bg[-1], node)
+            return
+        if first_fg_idx is not None:
+            root.insert_before(root.children[first_fg_idx], node, sep=b"\n\t")
+            return
+        root.insert_after(lib_syms, node)
+        return
+    if existing_bg:
+        root.insert_after(existing_bg[-1], node)
+        return
+    root.append_child(node, b"\n\t")
+
+
+def _default_netclass_entry() -> dict[str, object]:
+    """Return KiCad 10's canonical Default netclass entry for .kicad_pro."""
+    return {
+        "bus_width": 12,
+        "clearance": 0.2,
+        "diff_pair_gap": 0.25,
+        "diff_pair_via_gap": 0.25,
+        "diff_pair_width": 0.2,
+        "line_style": 0,
+        "microvia_diameter": 0.3,
+        "microvia_drill": 0.1,
+        "name": "Default",
+        "pcb_color": "rgba(0, 0, 0, 0.000)",
+        "priority": 2147483647,
+        "schematic_color": "rgba(0, 0, 0, 0.000)",
+        "track_width": 0.2,
+        "tuning_profile": "",
+        "via_diameter": 0.6,
+        "via_drill": 0.3,
+        "wire_width": 6,
+    }
+
+
+def _apply_project_netclass(
+    pro_file: Path,
+    name: str,
+    *,
+    nets: list[str] | None = None,
+    patterns: list[str] | None = None,
+    net_colors: dict[str, str] | None = None,
+    schematic_color: str = "",
+    pcb_color: str = "",
+    wire_width: float | None = None,
+    bus_width: float | None = None,
+    line_style: int | None = None,
+    track_width: float | None = None,
+    clearance: float | None = None,
+    via_diameter: float | None = None,
+    via_drill: float | None = None,
+    diff_pair_width: float | None = None,
+    diff_pair_gap: float | None = None,
+    priority: int | None = None,
+) -> dict[str, object]:
+    """Create or update a KiCad 9/10 netclass directly in a .kicad_pro JSON file.
+
+    Note on units matching KiCad's .kicad_pro format:
+      - wire_width and bus_width are in MILS (defaults: 6 and 12).
+      - track_width, clearance, via_diameter, via_drill, diff_pair_* are in mm.
+    """
+    if not pro_file.exists():
+        raise ToolError(f"Project file not found: {pro_file}.")
+    try:
+        pro_data = json.loads(pro_file.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+        raise ToolError(f"Failed to read project file: {exc}") from exc
+
+    ns = pro_data.setdefault("net_settings", {})
+    classes = ns.setdefault("classes", [])
+    if not any(cls.get("name") == "Default" for cls in classes):
+        classes.insert(0, _default_netclass_entry())
+    meta = ns.setdefault("meta", {})
+    if meta.get("version", 0) < 5:
+        meta["version"] = 5
+    if ns.get("netclass_assignments") is None:
+        ns["netclass_assignments"] = {}
+    if ns.get("netclass_patterns") is None:
+        ns["netclass_patterns"] = []
+    if ns.get("net_colors") is None:
+        ns["net_colors"] = {}
+
+    nc_entry: dict[str, object] = {"name": name}
+    if schematic_color:
+        nc_entry["schematic_color"] = _format_rgba_css(schematic_color)
+    if pcb_color:
+        nc_entry["pcb_color"] = _format_rgba_css(pcb_color)
+    if wire_width is not None:
+        nc_entry["wire_width"] = wire_width
+    if bus_width is not None:
+        nc_entry["bus_width"] = bus_width
+    if line_style is not None:
+        nc_entry["line_style"] = int(line_style)
+    if track_width is not None:
+        nc_entry["track_width"] = track_width
+    if clearance is not None:
+        nc_entry["clearance"] = clearance
+    if via_diameter is not None:
+        nc_entry["via_diameter"] = via_diameter
+    if via_drill is not None:
+        nc_entry["via_drill"] = via_drill
+    if diff_pair_width is not None:
+        nc_entry["diff_pair_width"] = diff_pair_width
+    if diff_pair_gap is not None:
+        nc_entry["diff_pair_gap"] = diff_pair_gap
+    if priority is not None:
+        nc_entry["priority"] = int(priority)
+
+    found_cls = None
+    for cls in classes:
+        if cls.get("name") == name:
+            cls.update(nc_entry)
+            found_cls = cls
+            break
+    if found_cls is None:
+        defaults: dict[str, object] = {
+            "bus_width": 12,
+            "line_style": 0,
+            "pcb_color": "rgba(0, 0, 0, 0.000)",
+            "schematic_color": "rgba(0, 0, 0, 0.000)",
+            "wire_width": 6,
+            "priority": len(classes),
+        }
+        defaults.update(nc_entry)
+        classes.append(defaults)
+        found_cls = defaults
+
+    assigned_count = 0
+    if nets:
+        for net_name in nets:
+            ns["netclass_assignments"][net_name] = name
+            assigned_count += 1
+
+    patterns_added = 0
+    if patterns:
+        existing_pats = {
+            (p.get("netclass"), p.get("pattern")) for p in ns["netclass_patterns"]
+        }
+        for pat in patterns:
+            if (name, pat) not in existing_pats:
+                ns["netclass_patterns"].append({"netclass": name, "pattern": pat})
+                existing_pats.add((name, pat))
+                patterns_added += 1
+
+    net_colors_set = 0
+    if net_colors:
+        for net_name, col in net_colors.items():
+            ns["net_colors"][net_name] = _format_rgb_css(col)
+            net_colors_set += 1
+
+    try:
+        _atomic_write(
+            pro_file,
+            (json.dumps(pro_data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+        )
+    except OSError as exc:
+        raise ToolError(f"Failed to write project file: {exc}") from exc
+
+    return {
+        "project_path": str(pro_file),
+        "netclass": name,
+        "entry": found_cls,
+        "nets_assigned": assigned_count,
+        "patterns_added": patterns_added,
+        "net_colors_set": net_colors_set,
+    }

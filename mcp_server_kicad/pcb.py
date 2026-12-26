@@ -67,6 +67,7 @@ from mcp_server_kicad._shared import (
     _DESTRUCTIVE,
     _EXPORT,
     _READ_ONLY,
+    _apply_project_netclass,
     FP_LIB_PATH,
     OUTPUT_DIR,
     PCB_PATH,
@@ -3832,6 +3833,10 @@ def set_net_class(
     clearance: float | None = None,
     via_size: float | None = None,
     via_drill: float | None = None,
+    schematic_color: str = "",
+    pcb_color: str = "",
+    wire_width: float | None = None,
+    patterns: list[str] | None = None,
     pcb_path: str = PCB_PATH,
 ) -> NetClassResult:
     """Create or update a net class with design rules and assign nets.
@@ -3846,6 +3851,10 @@ def set_net_class(
         clearance: Clearance in mm (None = use default)
         via_size: Via diameter in mm (None = use default)
         via_drill: Via drill in mm (None = use default)
+        schematic_color: Optional schematic color ('#RRGGBB', 'rgb(...)', 'rgba(...)')
+        pcb_color: Optional PCB color ('#RRGGBB', 'rgb(...)', 'rgba(...)')
+        wire_width: Optional schematic wire width in mils (KiCad default: 6)
+        patterns: Optional netclass wildcard patterns (e.g. ['/*LVDS*'])
         pcb_path: Path to .kicad_pcb file. Optional; omit to use the configured default.
     """
     pcb_file = Path(pcb_path).resolve()
@@ -3857,62 +3866,19 @@ def set_net_class(
             "A .kicad_pro file must exist alongside the .kicad_pcb file."
         )
 
-    # Read existing project JSON. UnicodeDecodeError is listed because it is a
-    # ValueError, not an OSError, so it used to escape as a raw traceback; it
-    # can still be raised by a file that is genuinely not UTF-8.
-    try:
-        pro_data = json.loads(pro_file.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
-        raise ToolError(f"Failed to read project file: {exc}") from exc
-
-    # Ensure net_settings structure exists
-    if "net_settings" not in pro_data:
-        pro_data["net_settings"] = {}
-    ns = pro_data["net_settings"]
-    if "classes" not in ns:
-        ns["classes"] = []
-    if "meta" not in ns:
-        ns["meta"] = {"version": 4}
-    if "netclass_assignments" not in ns or ns["netclass_assignments"] is None:
-        ns["netclass_assignments"] = {}
-
-    # Build the net class entry
-    nc_entry: dict[str, object] = {"name": name}
-    if track_width is not None:
-        nc_entry["track_width"] = track_width
-    if clearance is not None:
-        nc_entry["clearance"] = clearance
-    if via_size is not None:
-        nc_entry["via_diameter"] = via_size
-    if via_drill is not None:
-        nc_entry["via_drill"] = via_drill
-
-    # Update or add the net class in the classes list
-    found = False
-    for i, cls in enumerate(ns["classes"]):
-        if cls.get("name") == name:
-            ns["classes"][i].update(nc_entry)
-            found = True
-            break
-    if not found:
-        ns["classes"].append(nc_entry)
-
-    # Assign nets to this class
-    for net_name in nets:
-        ns["netclass_assignments"][net_name] = name
-
-    # Write back. ensure_ascii=False keeps a net class or path the user wrote in
-    # their own alphabet readable in their own file; the default escapes every
-    # non-ASCII character to \uXXXX, which is valid JSON KiCad reads back fine
-    # but is not what they had. UTF-8 to match the read above and KiCad's own
-    # encoding.
-    try:
-        _atomic_write(
-            pro_file,
-            (json.dumps(pro_data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
-        )
-    except OSError as exc:
-        raise ToolError(f"Failed to write project file: {exc}") from exc
+    _apply_project_netclass(
+        pro_file,
+        name,
+        nets=nets,
+        patterns=patterns,
+        schematic_color=schematic_color,
+        pcb_color=pcb_color,
+        wire_width=wire_width,
+        track_width=track_width,
+        clearance=clearance,
+        via_diameter=via_size,
+        via_drill=via_drill,
+    )
 
     return NetClassResult(
         net_class=name,

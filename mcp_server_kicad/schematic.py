@@ -40,10 +40,12 @@ from mcp_server_kicad._shared import (
     _check_rotation,
     _ensure_dir,
     _file_meta,
+    _format_sexpr_color,
     _gen_uuid,
     _kicad_root,
     _node_uuid,
     _open_sym_lib,
+    _parse_rgba,
     _read_kicad_bytes,
     _remove_root_symbol_instance,
     _require_kicad_path,
@@ -53,6 +55,7 @@ from mcp_server_kicad._shared import (
     _sheet_file_cst,
     _sheet_name_cst,
     _snap_grid,
+    _splice_background_node,
     _sym_property_cst,
     _system_sym_dirs,
     _upsert_root_symbol_instance,
@@ -571,6 +574,7 @@ def place_component(
     rotation: Literal[0, 90, 180, 270] = 0,
     symbol_lib_path: str = "",
     mirror: Literal["", "x", "y"] = "",
+    preserve_lib_field_positions: bool = True,
     schematic_path: str = SCH_PATH,
     project_path: str = "",
 ) -> str:
@@ -589,6 +593,9 @@ def place_component(
             library outside KiCad's stock set. Optional; omit to load the symbol
             from the stock library named by the lib_id prefix.
         mirror: Mirror axis ("x", "y", or "" for none)
+        preserve_lib_field_positions: When True (default), keep Reference and
+            Value offsets/effects defined by the library symbol instead of
+            forcing (x, y +/- 3.81) which can overlap vertical 2-pin symbols.
         schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
         project_path: Path to .kicad_pro file (for correct hierarchy resolution in sub-sheets)
     """
@@ -663,12 +670,42 @@ def place_component(
     sym_uuid = _gen_uuid()
     node.find("uuid").atoms[1].set_text(sym_uuid)
 
-    # Properties
+    # Properties (optionally honoring library symbol field anchors)
     props = node.find_all("property")
     props[0].atoms[2].set_text(reference)
-    _fill_at(props[0], x, y - 3.81, iu=SCH_IU_PER_MM)
     props[1].atoms[2].set_text(value)
-    _fill_at(props[1], x, y + 3.81, iu=SCH_IU_PER_MM)
+    if preserve_lib_field_positions:
+        lib_props = {p.atoms[1].text: p for p in lib_sym.find_all("property") if len(p.atoms) >= 2}
+        for idx, pname, fallback_dy in ((0, "Reference", -3.81), (1, "Value", 3.81)):
+            lp = lib_props.get(pname)
+            lat = lp.find("at") if lp is not None else None
+            if lat is not None and len(lat.atoms) >= 3:
+                lx, ly = float(lat.atoms[1].text), float(lat.atoms[2].text)
+                lrot = int(float(lat.atoms[3].text)) if len(lat.atoms) >= 4 else 0
+                # KiCad symbol library Y-axis is up; schematic Y-axis is down
+                rad = __import__("math").radians(rotation)
+                ca, sa = round(__import__("math").cos(rad)), round(__import__("math").sin(rad))
+                sy = -ly
+                sx = lx
+                if mirror == "x":
+                    sy = -sy
+                elif mirror == "y":
+                    sx = -sx
+                rx = sx * ca + sy * sa
+                ry = -sx * sa + sy * ca
+                _fill_at(props[idx], x + rx, y + ry, (lrot + rotation) % 360, iu=SCH_IU_PER_MM)
+                leff = lp.find("effects")
+                if leff is not None:
+                    cur_eff = props[idx].find("effects")
+                    if cur_eff is not None:
+                        new_eff = leff.copy()
+                        new_eff.sep = cur_eff.sep
+                        props[idx].children[props[idx].children.index(cur_eff)] = new_eff
+            else:
+                _fill_at(props[idx], x, y + fallback_dy, iu=SCH_IU_PER_MM)
+    else:
+        _fill_at(props[0], x, y - 3.81, iu=SCH_IU_PER_MM)
+        _fill_at(props[1], x, y + 3.81, iu=SCH_IU_PER_MM)
     _fill_at(props[2], x, y, iu=SCH_IU_PER_MM)
     _fill_at(props[3], x, y, iu=SCH_IU_PER_MM)
 
@@ -686,7 +723,7 @@ def place_component(
         pnode.find("uuid").atoms[1].set_text(_gen_uuid())
         node.insert_before(instances, pnode)
 
-    # Instances block — required by KiCad 9 for proper annotation
+    # Instances block -- required by KiCad 9/10 for proper annotation
     root_uuid = _node_uuid(root)
     if project_path:
         project_name, sheet_path = _resolve_hierarchy_path(project_path, schematic_path, root_uuid)
@@ -699,7 +736,10 @@ def place_component(
     ipath.atoms[1].set_text(sheet_path)
     ipath.find("reference").atoms[1].set_text(reference)
 
-    # If this is a sub-sheet in a parent project, also add parent instance
+    # Track written (project, path) pairs so parent scan never emits duplicates
+    seen_instances: set[tuple[str, str]] = {(project_name, sheet_path)}
+
+    # If this is a sub-sheet in a parent project, also add parent instance (if distinct)
     if project_path:
         sch_dir = Path(schematic_path).parent
         target_name = Path(schematic_path).name
@@ -712,12 +752,15 @@ def place_component(
             parent_root = _cst.parse(parent_sch_path.read_bytes()).lists[0]
             for s in parent_root.find_all("sheet"):
                 if _sheet_file_cst(s) == target_name:
-                    extra = project.copy()
-                    extra.atoms[1].set_text(pro_file.stem)
-                    epath = extra.find("path")
-                    epath.atoms[1].set_text(f"/{_node_uuid(parent_root)}/{_node_uuid(s)}")
-                    epath.find("reference").atoms[1].set_text(reference)
-                    instances.insert_after(project, extra)
+                    cand_key = (pro_file.stem, f"/{_node_uuid(parent_root)}/{_node_uuid(s)}")
+                    if cand_key not in seen_instances:
+                        extra = project.copy()
+                        extra.atoms[1].set_text(cand_key[0])
+                        epath = extra.find("path")
+                        epath.atoms[1].set_text(cand_key[1])
+                        epath.find("reference").atoms[1].set_text(reference)
+                        instances.insert_after(project, extra)
+                        seen_instances.add(cand_key)
                     break
             else:
                 continue
@@ -2947,12 +2990,95 @@ def auto_place_decoupling_cap(
     return "\n".join([f"{result} | pin 1->{power_net} | pin 2->{ground_net}", *notes])
 
 
+def _apply_font_effects(
+    effects_node,
+    *,
+    font_size: float | None = None,
+    bold: bool | None = None,
+    italic: bool | None = None,
+    color: str = "",
+    justify: str = "",
+    hide: bool | None = None,
+) -> None:
+    """Update font size, bold, italic, color, justify, and hide inside an (effects ...) node."""
+    font = effects_node.find("font")
+    if font is None:
+        font = _cst.parse(b"(font\n\t\t(size 1.27 1.27)\n\t)").lists[0]
+        effects_node.insert_before(effects_node.lists[0], font) if effects_node.lists else effects_node.append_child(font, b"\n\t\t")
+    if font_size is not None:
+        sz = font.find("size")
+        s_txt = _num(font_size, SCH_IU_PER_MM)
+        if sz is None:
+            font.append_child(_cst.parse(f"(size {s_txt} {s_txt})".encode("utf-8")).lists[0], b"\n\t\t\t")
+        else:
+            sz.atoms[1].set_text(s_txt)
+            sz.atoms[2].set_text(s_txt)
+    if bold is not None:
+        b_node = font.find("bold")
+        if bold and b_node is None:
+            font.append_child(_cst.parse(b"(bold yes)").lists[0], b"\n\t\t\t")
+        elif b_node is not None:
+            if bold:
+                if len(b_node.atoms) > 1:
+                    b_node.atoms[1].set_text("yes")
+                else:
+                    b_node.children.append(_cst.Atom(b"yes", b" "))
+            else:
+                font.remove_child(b_node)
+    if italic is not None:
+        i_node = font.find("italic")
+        if italic and i_node is None:
+            font.append_child(_cst.parse(b"(italic yes)").lists[0], b"\n\t\t\t")
+        elif i_node is not None:
+            if italic:
+                if len(i_node.atoms) > 1:
+                    i_node.atoms[1].set_text("yes")
+                else:
+                    i_node.children.append(_cst.Atom(b"yes", b" "))
+            else:
+                font.remove_child(i_node)
+    if color:
+        col_node = _cst.parse(_format_sexpr_color(color).encode("utf-8")).lists[0]
+        old_col = font.find("color")
+        if old_col is not None:
+            col_node.sep = old_col.sep
+            font.children[font.children.index(old_col)] = col_node
+        else:
+            font.append_child(col_node, b"\n\t\t\t")
+    if justify:
+        tokens = justify.strip().split()
+        j_node = _cst.parse(f"(justify {' '.join(tokens)})".encode("utf-8")).lists[0]
+        old_j = effects_node.find("justify")
+        if old_j is not None:
+            j_node.sep = old_j.sep
+            effects_node.children[effects_node.children.index(old_j)] = j_node
+        else:
+            effects_node.append_child(j_node, b"\n\t\t")
+    if hide is not None:
+        old_h = effects_node.find("hide")
+        if hide:
+            if old_h is None:
+                effects_node.append_child(_cst.parse(b"(hide yes)").lists[0], b"\n\t\t")
+            elif len(old_h.atoms) > 1:
+                old_h.atoms[1].set_text("yes")
+            else:
+                old_h.children.append(_cst.Atom(b"yes", b" "))
+        elif old_h is not None:
+            effects_node.remove_child(old_h)
+
+
 @mcp.tool(annotations=_ADDITIVE)
 def add_text(
     text: str,
     x: float,
     y: float,
     rotation: Literal[0, 90, 180, 270] = 0,
+    font_size: float = 1.27,
+    bold: bool = False,
+    italic: bool = False,
+    color: str = "",
+    justify: str = "",
+    exclude_from_sim: bool = False,
     schematic_path: str = SCH_PATH,
 ) -> str:
     """Add a text annotation to the schematic.
@@ -2962,6 +3088,12 @@ def add_text(
         x: X position
         y: Y position
         rotation: Rotation in degrees
+        font_size: Font height/width in mm (default 1.27)
+        bold: Bold text style (default False)
+        italic: Italic text style (default False)
+        color: Optional text color ('#RRGGBB', 'rgb(...)', 'rgba(...)')
+        justify: Optional justification tokens (e.g. 'left top', 'center')
+        exclude_from_sim: Exclude from simulation (default False)
         schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
     """
     tree, root, page_w, page_h, page_name = _open_sch_cst(schematic_path)
@@ -2969,8 +3101,19 @@ def add_text(
     _bounds_check(x, y, page_w, page_h, page_name)
     node = _TEXT_TPL.copy()
     node.atoms[1].set_text(text)
+    if exclude_from_sim:
+        ex = _cst.parse(b"(exclude_from_sim yes)").lists[0]
+        node.insert_before(node.find("at"), ex, sep=b"\n\t")
     _check_rotation(rotation)
     _fill_at(node, x, y, rotation, SCH_IU_PER_MM)
+    _apply_font_effects(
+        node.find("effects"),
+        font_size=font_size,
+        bold=bold if bold else None,
+        italic=italic if italic else None,
+        color=color,
+        justify=justify,
+    )
     node.find("uuid").atoms[1].set_text(_gen_uuid())
     _splice_sch_node(root, "text", node)
     _atomic_write(schematic_path, _cst.serialize(tree))
@@ -3645,6 +3788,13 @@ def export_schematic(
     format: Literal["pdf", "svg", "dxf"] = "pdf",
     schematic_path: str = SCH_PATH,
     output_dir: str = OUTPUT_DIR,
+    variant: str = "",
+    theme: str = "",
+    black_and_white: bool = False,
+    draw_hop_over: bool = False,
+    no_background_color: bool = False,
+    pages: str = "",
+    define_vars: dict[str, str] | None = None,
 ) -> SchematicExportResult:
     """Export schematic to PDF, SVG, or DXF format.
 
@@ -3656,6 +3806,13 @@ def export_schematic(
         format: Output format - "pdf", "svg", or "dxf"
         schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
         output_dir: Directory for output files. Optional; omit to use the configured default.
+        variant: Optional KiCad 10 design variant name (--variant)
+        theme: Optional color theme name (--theme)
+        black_and_white: Export in black and white (--black-and-white)
+        draw_hop_over: Draw hop-overs at wire crossings (--draw-hop-over)
+        no_background_color: Omit theme background color (--no-background-color)
+        pages: Optional comma-separated page numbers (--pages)
+        define_vars: Optional text variable overrides (-D KEY=VALUE)
     """
     _require_kicad_path(schematic_path, "schematic")
     # See export_pcb: the enum is for the model, this is for direct callers.
@@ -3666,9 +3823,26 @@ def export_schematic(
     out_dir = output_dir or str(Path(schematic_path).parent)
     stem = Path(schematic_path).stem
 
+    extra_args: list[str] = []
+    if variant and fmt in ("pdf", "svg"):
+        extra_args += ["--variant", variant]
+    if theme and fmt in ("pdf", "svg"):
+        extra_args += ["--theme", theme]
+    if black_and_white and fmt in ("pdf", "svg"):
+        extra_args.append("--black-and-white")
+    if draw_hop_over and fmt in ("pdf", "svg"):
+        extra_args.append("--draw-hop-over")
+    if no_background_color and fmt in ("pdf", "svg"):
+        extra_args.append("--no-background-color")
+    if pages and fmt in ("pdf", "svg"):
+        extra_args += ["--pages", pages]
+    if define_vars and fmt in ("pdf", "svg"):
+        for k, v in define_vars.items():
+            extra_args += ["--define-var", f"{k}={v}"]
+
     if fmt == "svg":
         _ensure_dir(out_dir)
-        _run_cli(["sch", "export", "svg", "--output", out_dir, schematic_path])
+        _run_cli(["sch", "export", "svg", *extra_args, "--output", out_dir, schematic_path])
         svgs = sorted(Path(out_dir).glob("*.svg"))
         return SchematicExportResult(
             path=out_dir,
@@ -3678,7 +3852,7 @@ def export_schematic(
         )
 
     out_path = str(Path(out_dir) / f"{stem}.{fmt}")
-    _run_cli(["sch", "export", fmt, "--output", out_path, schematic_path])
+    _run_cli(["sch", "export", fmt, *extra_args, "--output", out_path, schematic_path])
     meta = _file_meta(out_path)
     return SchematicExportResult(
         path=meta["path"],
@@ -3716,17 +3890,48 @@ def export_netlist(
 
 
 @mcp.tool(annotations=_EXPORT)
-def export_bom(schematic_path: str = SCH_PATH, output_dir: str = OUTPUT_DIR) -> BomExportResult:
+def export_bom(
+    schematic_path: str = SCH_PATH,
+    output_dir: str = OUTPUT_DIR,
+    variant: str = "",
+    fields: str = "",
+    labels: str = "",
+    group_by: str = "",
+    exclude_dnp: bool = False,
+    preset: str = "",
+) -> BomExportResult:
     """Export Bill of Materials (BOM) as CSV.
 
     Args:
         schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
         output_dir: Output directory. Optional; omit to use the configured default.
+        variant: Optional KiCad 10 design variant name (--variant)
+        fields: Optional comma-separated field list (--fields)
+        labels: Optional comma-separated column labels (--labels)
+        group_by: Optional fields to group references by (--group-by)
+        exclude_dnp: Exclude DNP symbols (--exclude-dnp)
+        preset: Optional BOM preset name (--preset)
     """
     _require_kicad_path(schematic_path, "schematic")
     out_dir = output_dir or str(Path(schematic_path).parent)
-    out_path = str(Path(out_dir) / (Path(schematic_path).stem + "-bom.csv"))
-    _run_cli(["sch", "export", "bom", "--output", out_path, schematic_path])
+    _ensure_dir(out_dir)
+    suffix = f"-bom-{variant}.csv" if variant else "-bom.csv"
+    out_path = str(Path(out_dir) / (Path(schematic_path).stem + suffix))
+    cmd = ["sch", "export", "bom", "--output", out_path]
+    if variant:
+        cmd += ["--variant", variant]
+    if fields:
+        cmd += ["--fields", fields]
+    if labels:
+        cmd += ["--labels", labels]
+    if group_by:
+        cmd += ["--group-by", group_by]
+    if exclude_dnp:
+        cmd.append("--exclude-dnp")
+    if preset:
+        cmd += ["--preset", preset]
+    cmd.append(schematic_path)
+    _run_cli(cmd)
     meta = _file_meta(out_path)
     with open(out_path, encoding="utf-8") as f:
         lines = f.readlines()
@@ -3737,6 +3942,1248 @@ def export_bom(schematic_path: str = SCH_PATH, output_dir: str = OUTPUT_DIR) -> 
         format="csv",
         component_count=component_count,
     )
+
+
+# ---------------------------------------------------------------------------
+# KiCad 10 tools: instance hygiene, field placement, flags, wire/text style,
+# native groups, shapes, textboxes, tables, netclass directives, rule areas,
+# buses, bus aliases, and per-component design variants
+# ---------------------------------------------------------------------------
+
+_STROKE_TYPES = {"default", "solid", "dash", "dot", "dash_dot", "dash_dot_dot"}
+
+
+def _set_stroke_node(
+    parent_node,
+    *,
+    width: float | None = None,
+    stroke_type: str = "",
+    color: str = "",
+) -> None:
+    if stroke_type and stroke_type not in _STROKE_TYPES:
+        raise ToolError(
+            f"Invalid stroke_type '{stroke_type}'. Use one of: {sorted(_STROKE_TYPES)}."
+        )
+    stroke = parent_node.find("stroke")
+    if stroke is None:
+        stroke = _cst.parse(b"(stroke\n\t\t(width 0)\n\t\t(type default)\n\t)").lists[0]
+        u = parent_node.find("uuid")
+        if u is not None:
+            parent_node.insert_before(u, stroke)
+        else:
+            parent_node.append_child(stroke, b"\n\t")
+    if width is not None:
+        w_txt = _num(width, SCH_IU_PER_MM)
+        wn = stroke.find("width")
+        if wn is None:
+            stroke.append_child(_cst.parse(f"(width {w_txt})".encode("utf-8")).lists[0], b"\n\t\t")
+        else:
+            wn.atoms[1].set_text(w_txt)
+    if stroke_type:
+        tn = stroke.find("type")
+        if tn is None:
+            stroke.append_child(_cst.parse(f"(type {stroke_type})".encode("utf-8")).lists[0], b"\n\t\t")
+        else:
+            tn.atoms[1].set_text(stroke_type)
+    if color:
+        cn = _cst.parse(_format_sexpr_color(color).encode("utf-8")).lists[0]
+        old_cn = stroke.find("color")
+        if old_cn is not None:
+            cn.sep = old_cn.sep
+            stroke.children[stroke.children.index(old_cn)] = cn
+        else:
+            stroke.append_child(cn, b"\n\t\t")
+
+
+def _set_fill_node(parent_node, fill_type: str, fill_color: str = "") -> None:
+    if fill_type not in ("none", "outline", "background", "color"):
+        raise ToolError(
+            f"Invalid fill_type '{fill_type}'. Use 'none', 'outline', 'background', or 'color'."
+        )
+    parts = [f"(fill\n\t\t(type {fill_type})"]
+    if fill_type == "color" and fill_color:
+        parts.append(f"\n\t\t{_format_sexpr_color(fill_color)}")
+    parts.append("\n\t)")
+    new_fill = _cst.parse("".join(parts).encode("utf-8")).lists[0]
+    old_fill = parent_node.find("fill")
+    if old_fill is not None:
+        new_fill.sep = old_fill.sep
+        parent_node.children[parent_node.children.index(old_fill)] = new_fill
+    else:
+        u = parent_node.find("uuid")
+        if u is not None:
+            parent_node.insert_before(u, new_fill)
+        else:
+            parent_node.append_child(new_fill, b"\n\t")
+
+
+@mcp.tool(annotations=_DESTRUCTIVE)
+def repair_schematic_instances(
+    schematic_path: str = SCH_PATH,
+    project_path: str = "",
+) -> dict:
+    """Deduplicate repeated (instances (project ... (path ...))) entries on symbols.
+
+    Fixes duplicate instance paths written by older place_component calls on
+    sub-sheets, and removes duplicate/orphaned rows from a legacy root
+    (symbol_instances ...) table when present.
+
+    Args:
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+        project_path: Optional .kicad_pro path (reserved for future root table cleanup)
+    """
+    _ = project_path
+    tree, root, *_ = _open_sch_cst(schematic_path)
+    symbols_checked = 0
+    symbols_repaired = 0
+    duplicate_paths_removed = 0
+    for sym in root.find_all("symbol"):
+        symbols_checked += 1
+        inst = sym.find("instances")
+        if inst is None:
+            continue
+        seen: set[tuple[str, str]] = set()
+        sym_changed = False
+        for proj_node in list(inst.find_all("project")):
+            pname = proj_node.atoms[1].text if len(proj_node.atoms) > 1 else ""
+            for path_node in list(proj_node.find_all("path")):
+                pstr = path_node.atoms[1].text if len(path_node.atoms) > 1 else ""
+                key = (pname, pstr)
+                if key in seen:
+                    proj_node.remove_child(path_node)
+                    duplicate_paths_removed += 1
+                    sym_changed = True
+                else:
+                    seen.add(key)
+            if not proj_node.find_all("path"):
+                inst.remove_child(proj_node)
+                sym_changed = True
+        if sym_changed:
+            symbols_repaired += 1
+
+    si = root.find("symbol_instances")
+    if si is not None:
+        seen_si: set[str] = set()
+        for entry in list(si.find_all("path")):
+            ep = entry.atoms[1].text if len(entry.atoms) > 1 else ""
+            if ep in seen_si:
+                si.remove_child(entry)
+                duplicate_paths_removed += 1
+            else:
+                seen_si.add(ep)
+
+    if duplicate_paths_removed > 0:
+        _atomic_write(schematic_path, _cst.serialize(tree))
+
+    return {
+        "schematic_path": schematic_path,
+        "symbols_checked": symbols_checked,
+        "symbols_repaired": symbols_repaired,
+        "duplicate_paths_removed": duplicate_paths_removed,
+    }
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def set_component_field_placement(
+    reference: str,
+    key: str,
+    x: float | None = None,
+    y: float | None = None,
+    rotation: Literal[0, 90, 180, 270] | None = None,
+    justify: str = "",
+    hide: bool | None = None,
+    font_size: float | None = None,
+    bold: bool | None = None,
+    italic: bool | None = None,
+    color: str = "",
+    schematic_path: str = SCH_PATH,
+) -> str:
+    """Reposition and restyle a component property/field (Reference, Value, etc.).
+
+    Args:
+        reference: Component reference designator (e.g. "R1")
+        key: Property name (e.g. "Reference", "Value", "MPN")
+        x: Optional new X position in mm
+        y: Optional new Y position in mm
+        rotation: Optional text rotation (0, 90, 180, 270)
+        justify: Optional justification tokens (e.g. "left bottom")
+        hide: Optional visibility flag (True hides, False shows)
+        font_size: Optional font size in mm
+        bold: Optional bold toggle
+        italic: Optional italic toggle
+        color: Optional text color ('#RRGGBB', 'rgb(...)', 'rgba(...)')
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    _check_rotation(rotation)
+    tree, root, *_ = _open_sch_cst(schematic_path)
+    sym = _find_sym_cst(root, reference)
+    if sym is None:
+        raise ToolError(f"Component {reference} not found." + _SEE_PLACED)
+    prop = next((p for p in sym.find_all("property") if p.atoms[1].text == key), None)
+    if prop is None:
+        raise ToolError(f"Property '{key}' not found on {reference}.")
+
+    at = prop.find("at")
+    cur_x = float(at.atoms[1].text) if at is not None and len(at.atoms) > 1 else 0.0
+    cur_y = float(at.atoms[2].text) if at is not None and len(at.atoms) > 2 else 0.0
+    cur_rot = float(at.atoms[3].text) if at is not None and len(at.atoms) > 3 else 0.0
+    nx = _snap(x, SCH_IU_PER_MM) if x is not None else cur_x
+    ny = _snap(y, SCH_IU_PER_MM) if y is not None else cur_y
+    nrot = float(rotation) if rotation is not None else cur_rot
+    _fill_at(prop, nx, ny, nrot, SCH_IU_PER_MM)
+
+    eff = prop.find("effects")
+    if eff is None:
+        eff = _cst.parse(b"(effects\n\t\t(font\n\t\t\t(size 1.27 1.27)\n\t\t)\n\t)").lists[0]
+        prop.append_child(eff, b"\n\t")
+    _apply_font_effects(
+        eff,
+        font_size=font_size,
+        bold=bold,
+        italic=italic,
+        color=color,
+        justify=justify,
+        hide=hide,
+    )
+    fa = sym.find("fields_autoplaced")
+    if fa is not None and (x is not None or y is not None):
+        sym.remove_child(fa)
+    _atomic_write(schematic_path, _cst.serialize(tree))
+    return f"Updated field {reference}.{key} at ({nx}, {ny}) rot={int(nrot)}"
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def set_component_flags(
+    reference: str,
+    dnp: bool | None = None,
+    in_bom: bool | None = None,
+    on_board: bool | None = None,
+    in_pos_files: bool | None = None,
+    exclude_from_sim: bool | None = None,
+    body_style: int | None = None,
+    schematic_path: str = SCH_PATH,
+) -> str:
+    """Set KiCad 10 component flags on all placed units of a reference.
+
+    Args:
+        reference: Component reference designator (e.g. "R1")
+        dnp: Do Not Populate flag
+        in_bom: Include in BOM flag
+        on_board: Include on PCB flag
+        in_pos_files: KiCad 10 include in pick-and-place position files flag
+        exclude_from_sim: Exclude from SPICE simulation flag
+        body_style: KiCad 10 alternate body style index (e.g. 1=standard, 2=DeMorgan)
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    tree, root, *_ = _open_sch_cst(schematic_path)
+    syms = _find_syms_cst(root, reference)
+    if not syms:
+        raise ToolError(f"Component {reference} not found." + _SEE_PLACED)
+
+    bool_flags = {
+        "dnp": dnp,
+        "in_bom": in_bom,
+        "on_board": on_board,
+        "in_pos_files": in_pos_files,
+        "exclude_from_sim": exclude_from_sim,
+    }
+    for sym in syms:
+        for flag_name, val in bool_flags.items():
+            if val is None:
+                continue
+            txt = "yes" if val else "no"
+            existing = sym.find(flag_name)
+            if existing is not None:
+                existing.atoms[1].set_text(txt)
+            else:
+                new_n = _cst.parse(f"({flag_name} {txt})".encode("utf-8")).lists[0]
+                anchor = sym.find("uuid") or sym.find("property")
+                if anchor is not None:
+                    sym.insert_before(anchor, new_n, sep=b"\n\t\t")
+                else:
+                    sym.append_child(new_n, b"\n\t\t")
+        if body_style is not None:
+            bs = sym.find("body_style")
+            if bs is not None:
+                bs.atoms[1].set_text(str(int(body_style)))
+            else:
+                new_bs = _cst.parse(f"(body_style {int(body_style)})".encode("utf-8")).lists[0]
+                anchor = sym.find("exclude_from_sim") or sym.find("uuid")
+                if anchor is not None:
+                    sym.insert_before(anchor, new_bs, sep=b"\n\t\t")
+                else:
+                    sym.append_child(new_bs, b"\n\t\t")
+    _atomic_write(schematic_path, _cst.serialize(tree))
+    return f"Updated flags on {len(syms)} unit(s) of {reference}"
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def set_schematic_wire_style(
+    net_name: str = "",
+    wires: list[WireSpec] | None = None,
+    width: float | None = None,
+    stroke_type: Literal["default", "solid", "dash", "dot", "dash_dot", "dash_dot_dot"] = "default",
+    color: str = "",
+    color_junctions: bool = True,
+    schematic_path: str = SCH_PATH,
+) -> str:
+    """Apply stroke width, line style, and RGBA color to wires/junctions on a net.
+
+    Args:
+        net_name: Optional net label name to BFS-collect connected wires and junctions
+        wires: Optional explicit wire segments [{x1, y1, x2, y2}, ...]
+        width: Optional stroke width in mm (0 = KiCad default)
+        stroke_type: Stroke line style
+        color: Optional color ('#RRGGBB', 'rgb(...)', 'rgba(...)')
+        color_junctions: Apply color to connected junctions (default True)
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    if not net_name and not wires:
+        raise ToolError("Provide 'net_name' and/or 'wires' to style.")
+    tree, root, *_ = _open_sch_cst(schematic_path)
+    tol = 0.1
+    all_wires = [(w, _wire_xys(w)) for w in root.find_all("wire")]
+    targets = []
+    target_pts: set[tuple[float, float]] = set()
+
+    if wires:
+        for spec in wires:
+            x1, y1, x2, y2 = spec["x1"], spec["y1"], spec["x2"], spec["y2"]
+            for w_node, pts in all_wires:
+                if len(pts) < 2:
+                    continue
+                (p0x, p0y), (p1x, p1y) = pts[0], pts[1]
+                fwd = abs(p0x - x1) < tol and abs(p0y - y1) < tol and abs(p1x - x2) < tol and abs(p1y - y2) < tol
+                rev = abs(p0x - x2) < tol and abs(p0y - y2) < tol and abs(p1x - x1) < tol and abs(p1y - y1) < tol
+                if fwd or rev:
+                    targets.append(w_node)
+                    target_pts.update([pts[0], pts[1]])
+
+    if net_name:
+        seeds: set[tuple[float, float]] = set()
+        for tok in ("label", "global_label", "hierarchical_label"):
+            for lbl in root.find_all(tok):
+                if _node_text(lbl) == net_name:
+                    seeds.add(_node_xy(lbl))
+        libs = _connectivity.lib_index(root)
+        for sym in root.find_all("symbol"):
+            lib_sym = libs.get(_connectivity.lib_key(sym))
+            if lib_sym is not None and lib_sym.find("power") is not None:
+                val = _sym_property_cst(sym, "Value")
+                if val == net_name:
+                    ref = _sym_property_cst(sym, "Reference") or ""
+                    for unit_n in _instance_units(lib_sym, _sym_unit_cst(sym), _sym_body_style_cst(sym)):
+                        for pin in unit_n.find_all("pin"):
+                            try:
+                                px, py, _ = _connectivity.pin_point_mm(sym, pin, ref)
+                                seeds.add((px, py))
+                            except _connectivity.Refusal:
+                                pass
+        seen_pts = set(seeds)
+        frontier = set(seeds)
+        seen_wires: set[int] = {id(n) for n in targets}
+        while frontier:
+            nxt: set[tuple[float, float]] = set()
+            for fx, fy in frontier:
+                for w_node, pts in all_wires:
+                    if len(pts) < 2:
+                        continue
+                    (p0x, p0y), (p1x, p1y) = pts[0], pts[1]
+                    hit0 = abs(p0x - fx) < tol and abs(p0y - fy) < tol
+                    hit1 = abs(p1x - fx) < tol and abs(p1y - fy) < tol
+                    if hit0 or hit1:
+                        if id(w_node) not in seen_wires:
+                            seen_wires.add(id(w_node))
+                            targets.append(w_node)
+                        for pt in (pts[0], pts[1]):
+                            if pt not in seen_pts:
+                                seen_pts.add(pt)
+                                nxt.add(pt)
+            frontier = nxt
+        target_pts.update(seen_pts)
+
+    for w_node in targets:
+        _set_stroke_node(w_node, width=width, stroke_type=stroke_type, color=color)
+
+    j_count = 0
+    if color_junctions and color and target_pts:
+        r, g, b, a = _parse_rgba(color)
+        r_i, g_i, b_i = r, g, b
+        a_txt = "1" if a == 1.0 else ("0" if a == 0.0 else f"{a:.4f}".rstrip("0").rstrip("."))
+        for j in root.find_all("junction"):
+            jx, jy = _node_xy(j)
+            if any(abs(jx - px) < tol and abs(jy - py) < tol for px, py in target_pts):
+                cn = _cst.parse(f"(color {r_i} {g_i} {b_i} {a_txt})".encode("utf-8")).lists[0]
+                old_cn = j.find("color")
+                if old_cn is not None:
+                    cn.sep = old_cn.sep
+                    j.children[j.children.index(old_cn)] = cn
+                else:
+                    j.append_child(cn, b"\n\t")
+                j_count += 1
+
+    if targets or j_count:
+        _atomic_write(schematic_path, _cst.serialize(tree))
+    return f"Styled {len(targets)} wire(s) and {j_count} junction(s)"
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def set_schematic_text_style(
+    text: str,
+    x: float | None = None,
+    y: float | None = None,
+    font_size: float | None = None,
+    bold: bool | None = None,
+    italic: bool | None = None,
+    color: str = "",
+    justify: str = "",
+    schematic_path: str = SCH_PATH,
+) -> str:
+    """Update font size, bold, italic, color, and justification on matching text items.
+
+    Args:
+        text: Text content to match (exact match or substring when position is omitted)
+        x: Optional X coordinate filter (mm)
+        y: Optional Y coordinate filter (mm)
+        font_size: Optional font size in mm
+        bold: Optional bold flag
+        italic: Optional italic flag
+        color: Optional text color ('#RRGGBB', 'rgb(...)', 'rgba(...)')
+        justify: Optional justification tokens
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    tree, root, *_ = _open_sch_cst(schematic_path)
+    tol = 0.5
+    matched = 0
+    for node in root.find_all("text"):
+        if _node_text(node) != text:
+            continue
+        if x is not None and y is not None:
+            nx, ny = _node_xy(node)
+            if not (abs(nx - x) < tol and abs(ny - y) < tol):
+                continue
+        eff = node.find("effects")
+        if eff is None:
+            eff = _cst.parse(b"(effects\n\t\t(font\n\t\t\t(size 1.27 1.27)\n\t\t)\n\t)").lists[0]
+            node.append_child(eff, b"\n\t")
+        _apply_font_effects(eff, font_size=font_size, bold=bold, italic=italic, color=color, justify=justify)
+        matched += 1
+    if not matched:
+        raise ToolError(f"Text '{text}' not found.")
+    _atomic_write(schematic_path, _cst.serialize(tree))
+    return f"Styled {matched} text item(s) matching '{text}'"
+
+
+def _collect_uuids_in_bbox(root, bbox: list[float]) -> list[str]:
+    x1, y1 = min(bbox[0], bbox[2]), min(bbox[1], bbox[3])
+    x2, y2 = max(bbox[0], bbox[2]), max(bbox[1], bbox[3])
+    out: list[str] = []
+    tags = (
+        "symbol",
+        "wire",
+        "bus",
+        "bus_entry",
+        "junction",
+        "no_connect",
+        "label",
+        "global_label",
+        "hierarchical_label",
+        "netclass_flag",
+        "text",
+        "text_box",
+        "rectangle",
+        "polyline",
+    )
+    for node in root.lists:
+        if node.head not in tags:
+            continue
+        u = _node_uuid(node)
+        if not u:
+            continue
+        inside = False
+        at = node.find("at")
+        if at is not None and len(at.atoms) >= 3:
+            px, py = float(at.atoms[1].text), float(at.atoms[2].text)
+            inside = x1 <= px <= x2 and y1 <= py <= y2
+        elif node.find("pts") is not None:
+            xys = node.find("pts").find_all("xy")
+            if xys:
+                inside = all(
+                    x1 <= float(p.atoms[1].text) <= x2 and y1 <= float(p.atoms[2].text) <= y2
+                    for p in xys
+                )
+        elif node.find("start") is not None and node.find("end") is not None:
+            st, en = node.find("start"), node.find("end")
+            inside = (
+                x1 <= float(st.atoms[1].text) <= x2
+                and y1 <= float(st.atoms[2].text) <= y2
+                and x1 <= float(en.atoms[1].text) <= x2
+                and y1 <= float(en.atoms[2].text) <= y2
+            )
+        if inside:
+            out.append(u)
+    return out
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def add_schematic_group(
+    name: str,
+    member_uuids: list[str] | None = None,
+    references: list[str] | None = None,
+    bbox: list[float] | None = None,
+    schematic_path: str = SCH_PATH,
+) -> dict:
+    """Create or replace a native KiCad 10 schematic (group "<name>" (uuid ...) (members ...)).
+
+    Enforces KiCad 10's invariant that each item UUID belongs to at most one
+    direct parent group (moving UUIDs out of older groups automatically).
+
+    Args:
+        name: Group name (e.g. "GRP_PD_FRONT_END")
+        member_uuids: Optional explicit UUIDs of schematic items
+        references: Optional component reference designators to resolve to UUIDs
+        bbox: Optional [x1, y1, x2, y2] mm box to collect items inside
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    if not name:
+        raise ToolError("Group 'name' is required.")
+    tree, root, *_ = _open_sch_cst(schematic_path)
+    valid_uuids = {
+        _node_uuid(n)
+        for n in root.lists
+        if n.head != "group" and _node_uuid(n)
+    }
+    wanted: list[str] = []
+    seen: set[str] = set()
+
+    def _add_u(u: str) -> None:
+        if u and u not in seen:
+            seen.add(u)
+            wanted.append(u)
+
+    for u in member_uuids or []:
+        if u not in valid_uuids:
+            raise ToolError(f"UUID '{u}' does not exist on this sheet.")
+        _add_u(u)
+    for ref in references or []:
+        syms = _find_syms_cst(root, ref)
+        if not syms:
+            raise ToolError(f"Component {ref} not found." + _SEE_PLACED)
+        for s in syms:
+            _add_u(_node_uuid(s))
+    if bbox is not None:
+        if len(bbox) != 4:
+            raise ToolError("bbox must be [x1, y1, x2, y2].")
+        for u in _collect_uuids_in_bbox(root, bbox):
+            _add_u(u)
+
+    if not wanted:
+        raise ToolError("No members resolved for group; KiCad 10 forbids empty groups.")
+
+    # Remove existing group with same name, and detach wanted UUIDs from any other group
+    for grp in list(root.find_all("group")):
+        gname = grp.atoms[1].text if len(grp.atoms) > 1 else ""
+        if gname == name:
+            root.remove_child(grp)
+    _leave_groups(root, set(wanted))
+
+    grp_uuid = _gen_uuid()
+    members_txt = " ".join(f'"{u}"' for u in wanted)
+    grp_node = _cst.parse(
+        f'(group "{name.replace(chr(34), chr(92) + chr(34))}"\n\t\t(uuid "{grp_uuid}")\n\t\t(members {members_txt})\n\t)'.encode(
+            "utf-8"
+        )
+    ).lists[0]
+    _splice_sch_node(root, "group", grp_node)
+    _atomic_write(schematic_path, _cst.serialize(tree))
+    return {"name": name, "uuid": grp_uuid, "member_count": len(wanted), "members": wanted}
+
+
+@mcp.tool(annotations=_DESTRUCTIVE)
+def remove_schematic_group(name: str, schematic_path: str = SCH_PATH) -> str:
+    """Remove a native KiCad 10 schematic group by name (keeps all member items).
+
+    Args:
+        name: Group name to remove
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    tree, root, *_ = _open_sch_cst(schematic_path)
+    matched = [g for g in root.find_all("group") if len(g.atoms) > 1 and g.atoms[1].text == name]
+    if not matched:
+        raise ToolError(f"Group '{name}' not found.")
+    for g in matched:
+        root.remove_child(g)
+    _atomic_write(schematic_path, _cst.serialize(tree))
+    return f"Removed {len(matched)} group(s) named '{name}'"
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def list_schematic_groups(schematic_path: str = SCH_PATH) -> list[dict]:
+    """List all native KiCad 10 (group ...) definitions on a schematic sheet.
+
+    Args:
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    _, root, *_ = _open_sch_cst(schematic_path)
+    out = []
+    for g in root.find_all("group"):
+        m = g.find("members")
+        members = [a.text for a in m.atoms[1:]] if m is not None else []
+        out.append(
+            {
+                "name": g.atoms[1].text if len(g.atoms) > 1 else "",
+                "uuid": _node_uuid(g),
+                "member_count": len(members),
+                "members": members,
+            }
+        )
+    return out
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def add_schematic_rectangle(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    stroke_width: float = 0.28,
+    stroke_type: Literal["default", "solid", "dash", "dot", "dash_dot", "dash_dot_dot"] = "dash",
+    stroke_color: str = "",
+    fill_type: Literal["none", "outline", "background", "color"] = "none",
+    fill_color: str = "",
+    background: bool = True,
+    schematic_path: str = SCH_PATH,
+) -> dict:
+    """Add a native KiCad (rectangle ...) graphic (e.g. dashed/tinted group frame).
+
+    By default (background=True), splices immediately after (lib_symbols ...)
+    so translucent fills render BEHIND components, wires, and text.
+
+    Args:
+        x1: Left/start X coordinate in mm
+        y1: Top/start Y coordinate in mm
+        x2: Right/end X coordinate in mm
+        y2: Bottom/end Y coordinate in mm
+        stroke_width: Border stroke width in mm (default 0.28)
+        stroke_type: Border line style (default 'dash')
+        stroke_color: Optional border color ('#RRGGBB', 'rgb(...)', 'rgba(...)')
+        fill_type: 'none', 'outline', 'background', or 'color'
+        fill_color: RGBA/hex fill color when fill_type='color'
+        background: Insert behind symbols/wires (default True)
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    tree, root, page_w, page_h, page_name = _open_sch_cst(schematic_path)
+    sx1, sy1 = _snap(x1, SCH_IU_PER_MM), _snap(y1, SCH_IU_PER_MM)
+    sx2, sy2 = _snap(x2, SCH_IU_PER_MM), _snap(y2, SCH_IU_PER_MM)
+    _bounds_check(sx1, sy1, page_w, page_h, page_name)
+    _bounds_check(sx2, sy2, page_w, page_h, page_name)
+
+    uid = _gen_uuid()
+    node = _cst.parse(
+        f"(rectangle\n\t\t(start {_num(sx1, SCH_IU_PER_MM)} {_num(sy1, SCH_IU_PER_MM)})"
+        f"\n\t\t(end {_num(sx2, SCH_IU_PER_MM)} {_num(sy2, SCH_IU_PER_MM)})"
+        f"\n\t\t(stroke\n\t\t\t(width {_num(stroke_width, SCH_IU_PER_MM)})"
+        f"\n\t\t\t(type {stroke_type})\n\t\t)"
+        f"\n\t\t(fill\n\t\t\t(type {fill_type})\n\t\t)"
+        f'\n\t\t(uuid "{uid}")\n\t)'.encode("utf-8")
+    ).lists[0]
+    _set_stroke_node(node, width=stroke_width, stroke_type=stroke_type, color=stroke_color)
+    _set_fill_node(node, fill_type, fill_color)
+    if background:
+        _splice_background_node(root, node)
+    else:
+        _splice_sch_node(root, "rectangle", node)
+    _atomic_write(schematic_path, _cst.serialize(tree))
+    return {"uuid": uid, "x1": sx1, "y1": sy1, "x2": sx2, "y2": sy2}
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def add_schematic_polyline(
+    points: list[PointSpec],
+    stroke_width: float = 0.25,
+    stroke_type: Literal["default", "solid", "dash", "dot", "dash_dot", "dash_dot_dot"] = "solid",
+    stroke_color: str = "",
+    fill_type: Literal["none", "outline", "background", "color"] = "none",
+    fill_color: str = "",
+    background: bool = True,
+    schematic_path: str = SCH_PATH,
+) -> dict:
+    """Add a native KiCad graphic (polyline ...) for diagrams and annotations.
+
+    Args:
+        points: Ordered list of {x, y} dicts (minimum 2 points)
+        stroke_width: Stroke width in mm (default 0.25)
+        stroke_type: Stroke line style
+        stroke_color: Optional stroke color
+        fill_type: 'none', 'outline', 'background', or 'color'
+        fill_color: Optional fill color when fill_type='color'
+        background: Insert behind symbols/wires (default True)
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    if len(points) < 2:
+        raise ToolError("Polyline requires at least 2 points.")
+    tree, root, *_ = _open_sch_cst(schematic_path)
+    uid = _gen_uuid()
+    pts_txt = " ".join(
+        f"(xy {_num(_snap(p['x'], SCH_IU_PER_MM), SCH_IU_PER_MM)} {_num(_snap(p['y'], SCH_IU_PER_MM), SCH_IU_PER_MM)})"
+        for p in points
+    )
+    node = _cst.parse(
+        f"(polyline\n\t\t(pts\n\t\t\t{pts_txt}\n\t\t)"
+        f"\n\t\t(stroke\n\t\t\t(width {_num(stroke_width, SCH_IU_PER_MM)})"
+        f"\n\t\t\t(type {stroke_type})\n\t\t)"
+        f"\n\t\t(fill\n\t\t\t(type {fill_type})\n\t\t)"
+        f'\n\t\t(uuid "{uid}")\n\t)'.encode("utf-8")
+    ).lists[0]
+    _set_stroke_node(node, width=stroke_width, stroke_type=stroke_type, color=stroke_color)
+    _set_fill_node(node, fill_type, fill_color)
+    if background:
+        _splice_background_node(root, node)
+    else:
+        _splice_sch_node(root, "polyline", node)
+    _atomic_write(schematic_path, _cst.serialize(tree))
+    return {"uuid": uid, "point_count": len(points)}
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def list_schematic_graphics(schematic_path: str = SCH_PATH) -> list[dict]:
+    """List graphic shapes (rectangle, polyline, circle, arc, textbox) in a schematic.
+
+    Args:
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    _, root, *_ = _open_sch_cst(schematic_path)
+    out = []
+    for node in root.lists:
+        if node.head not in ("rectangle", "polyline", "circle", "arc", "text_box", "rule_area"):
+            continue
+        item: dict = {"type": node.head, "uuid": _node_uuid(node)}
+        st, en = node.find("start"), node.find("end")
+        if st is not None and en is not None:
+            item["x1"], item["y1"] = float(st.atoms[1].text), float(st.atoms[2].text)
+            item["x2"], item["y2"] = float(en.atoms[1].text), float(en.atoms[2].text)
+        at = node.find("at")
+        if at is not None and len(at.atoms) >= 3:
+            item["x"], item["y"] = float(at.atoms[1].text), float(at.atoms[2].text)
+        stroke = node.find("stroke")
+        if stroke is not None:
+            tn = stroke.find("type")
+            item["stroke_type"] = tn.atoms[1].text if tn is not None and len(tn.atoms) > 1 else "default"
+        out.append(item)
+    return out
+
+
+@mcp.tool(annotations=_DESTRUCTIVE)
+def remove_schematic_graphic(
+    uuid: str = "",
+    graphic_type: str = "",
+    schematic_path: str = SCH_PATH,
+) -> str:
+    """Remove graphic shape(s) by UUID or by type (rectangle, polyline, textbox, rule_area).
+
+    Args:
+        uuid: Exact UUID of graphic to remove
+        graphic_type: Optional graphic type to remove all of when uuid is empty
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    if not uuid and not graphic_type:
+        raise ToolError("Provide 'uuid' or 'graphic_type'.")
+    tree, root, *_ = _open_sch_cst(schematic_path)
+    allowed = {"rectangle", "polyline", "circle", "arc", "text_box", "rule_area"}
+    matched = []
+    for node in list(root.lists):
+        if node.head not in allowed:
+            continue
+        if uuid and _node_uuid(node) == uuid:
+            matched.append(node)
+        elif not uuid and graphic_type and node.head == graphic_type:
+            matched.append(node)
+    if not matched:
+        raise ToolError("No matching schematic graphic found.")
+    gone = {_node_uuid(n) for n in matched}
+    for n in matched:
+        root.remove_child(n)
+    _leave_groups(root, gone)
+    _atomic_write(schematic_path, _cst.serialize(tree))
+    return f"Removed {len(matched)} schematic graphic(s)"
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def add_schematic_textbox(
+    text: str,
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+    font_size: float = 1.27,
+    bold: bool = False,
+    color: str = "",
+    justify: str = "left top",
+    stroke_width: float = 0.15,
+    stroke_type: Literal["default", "solid", "dash", "dot", "dash_dot", "dash_dot_dot"] = "solid",
+    stroke_color: str = "",
+    fill_type: Literal["none", "outline", "background", "color"] = "none",
+    fill_color: str = "",
+    margin: float = 1.0,
+    schematic_path: str = SCH_PATH,
+) -> dict:
+    """Add a native KiCad bordered/tinted multi-line (textbox ...).
+
+    Args:
+        text: Textbox content
+        x: Top-left X coordinate in mm
+        y: Top-left Y coordinate in mm
+        width: Box width in mm
+        height: Box height in mm
+        font_size: Font size in mm (default 1.27)
+        bold: Bold text (default False)
+        color: Optional text color
+        justify: Justification tokens (default "left top")
+        stroke_width: Border width in mm (default 0.15)
+        stroke_type: Border line style
+        stroke_color: Optional border color
+        fill_type: 'none', 'outline', 'background', or 'color'
+        fill_color: Optional fill color when fill_type='color'
+        margin: Text padding in mm on all sides (default 1.0)
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    tree, root, page_w, page_h, page_name = _open_sch_cst(schematic_path)
+    sx, sy = _snap(x, SCH_IU_PER_MM), _snap(y, SCH_IU_PER_MM)
+    sw, sh = _snap(width, SCH_IU_PER_MM), _snap(height, SCH_IU_PER_MM)
+    _bounds_check(sx, sy, page_w, page_h, page_name)
+    uid = _gen_uuid()
+    m_txt = _num(margin, SCH_IU_PER_MM)
+    node = _cst.parse(
+        f'(text_box "X"\n\t\t(exclude_from_sim no)\n\t\t(at {_num(sx, SCH_IU_PER_MM)} {_num(sy, SCH_IU_PER_MM)} 0)'
+        f"\n\t\t(size {_num(sw, SCH_IU_PER_MM)} {_num(sh, SCH_IU_PER_MM)})"
+        f"\n\t\t(margins {m_txt} {m_txt} {m_txt} {m_txt})"
+        f"\n\t\t(stroke\n\t\t\t(width {_num(stroke_width, SCH_IU_PER_MM)})\n\t\t\t(type {stroke_type})\n\t\t)"
+        f"\n\t\t(fill\n\t\t\t(type {fill_type})\n\t\t)"
+        f"\n\t\t(effects\n\t\t\t(font\n\t\t\t\t(size {_num(font_size, SCH_IU_PER_MM)} {_num(font_size, SCH_IU_PER_MM)})\n\t\t\t)\n\t\t\t(justify left top)\n\t\t)"
+        f'\n\t\t(uuid "{uid}")\n\t)'.encode("utf-8")
+    ).lists[0]
+    node.atoms[1].set_text(text)
+    _set_stroke_node(node, width=stroke_width, stroke_type=stroke_type, color=stroke_color)
+    _set_fill_node(node, fill_type, fill_color)
+    _apply_font_effects(
+        node.find("effects"),
+        font_size=font_size,
+        bold=bold if bold else None,
+        color=color,
+        justify=justify,
+    )
+    _splice_sch_node(root, "text_box", node)
+    _atomic_write(schematic_path, _cst.serialize(tree))
+    return {"uuid": uid, "x": sx, "y": sy, "width": sw, "height": sh}
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def add_schematic_table(
+    rows: list[list[str]],
+    x: float,
+    y: float,
+    column_widths: list[float] | None = None,
+    row_height: float = 5.08,
+    font_size: float = 1.27,
+    header_fill_color: str = "",
+    schematic_path: str = SCH_PATH,
+) -> dict:
+    """Add a native KiCad 9/10 (table (column_count ...) (cells (table_cell ...))).
+
+    Args:
+        rows: 2D list of strings (first row is header)
+        x: Top-left X coordinate in mm
+        y: Top-left Y coordinate in mm
+        column_widths: Optional explicit column widths in mm (default 25.4 each)
+        row_height: Row height in mm (default 5.08)
+        font_size: Cell font size in mm (default 1.27)
+        header_fill_color: Optional header row fill color
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    if not rows or not rows[0]:
+        raise ToolError("Table requires at least one non-empty row.")
+    col_count = max(len(r) for r in rows)
+    widths = list(column_widths) if column_widths else [25.4] * col_count
+    if len(widths) != col_count:
+        raise ToolError(f"Expected {col_count} column_widths, got {len(widths)}.")
+
+    tree, root, *_ = _open_sch_cst(schematic_path)
+    sx, sy = _snap(x, SCH_IU_PER_MM), _snap(y, SCH_IU_PER_MM)
+    rh = _snap(row_height, SCH_IU_PER_MM)
+    cw_txt = " ".join(_num(_snap(w, SCH_IU_PER_MM), SCH_IU_PER_MM) for w in widths)
+    rh_txt = " ".join(_num(rh, SCH_IU_PER_MM) for _ in rows)
+    fs_txt = _num(font_size, SCH_IU_PER_MM)
+
+    cell_nodes: list[str] = []
+    cy = sy
+    for r_idx, row in enumerate(rows):
+        cx = sx
+        for c_idx in range(col_count):
+            txt = row[c_idx] if c_idx < len(row) else ""
+            esc = txt.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+            cw = _snap(widths[c_idx], SCH_IU_PER_MM)
+            if r_idx == 0 and header_fill_color:
+                fill_s = f"(fill\n\t\t\t\t\t(type color)\n\t\t\t\t\t{_format_sexpr_color(header_fill_color)}\n\t\t\t\t)"
+            else:
+                fill_s = "(fill\n\t\t\t\t\t(type none)\n\t\t\t\t)"
+            bold_s = "\n\t\t\t\t\t\t(bold yes)" if r_idx == 0 else ""
+            cell_nodes.append(
+                f'\t\t\t(table_cell "{esc}"\n'
+                f"\t\t\t\t(exclude_from_sim no)\n"
+                f"\t\t\t\t(at {_num(cx, SCH_IU_PER_MM)} {_num(cy, SCH_IU_PER_MM)} 0)\n"
+                f"\t\t\t\t(size {_num(cw, SCH_IU_PER_MM)} {_num(rh, SCH_IU_PER_MM)})\n"
+                f"\t\t\t\t(margins 0.9525 0.9525 0.9525 0.9525)\n"
+                f"\t\t\t\t(span 1 1)\n"
+                f"\t\t\t\t{fill_s}\n"
+                f"\t\t\t\t(effects\n"
+                f"\t\t\t\t\t(font\n"
+                f"\t\t\t\t\t\t(size {fs_txt} {fs_txt}){bold_s}\n"
+                f"\t\t\t\t\t)\n"
+                f"\t\t\t\t\t(justify left top)\n"
+                f"\t\t\t\t)\n"
+                f"\t\t\t)"
+            )
+            cx += cw
+        cy += rh
+
+    tbl_txt = (
+        f"(table\n"
+        f"\t\t(column_count {col_count})\n"
+        f"\t\t(border\n\t\t\t(external yes)\n\t\t\t(header yes)\n\t\t\t(stroke\n\t\t\t\t(width 0)\n\t\t\t\t(type solid)\n\t\t\t)\n\t\t)\n"
+        f"\t\t(separators\n\t\t\t(rows yes)\n\t\t\t(cols yes)\n\t\t\t(stroke\n\t\t\t\t(width 0)\n\t\t\t\t(type solid)\n\t\t\t)\n\t\t)\n"
+        f"\t\t(column_widths {cw_txt})\n"
+        f"\t\t(row_heights {rh_txt})\n"
+        f"\t\t(cells\n" + "\n".join(cell_nodes) + "\n\t\t)\n\t)"
+    )
+    tbl_node = _cst.parse(tbl_txt.encode("utf-8")).lists[0]
+    _splice_sch_node(root, "table", tbl_node)
+    _atomic_write(schematic_path, _cst.serialize(tree))
+    return {"x": sx, "y": sy, "rows": len(rows), "columns": col_count}
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def list_schematic_tables(schematic_path: str = SCH_PATH) -> list[dict]:
+    """List native KiCad 9/10 (table ...) elements in a schematic.
+
+    Args:
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    _, root, *_ = _open_sch_cst(schematic_path)
+    out = []
+    for tbl in root.find_all("table"):
+        cc = tbl.find("column_count")
+        rh = tbl.find("row_heights")
+        cells = tbl.find("cells")
+        cell_list = cells.find_all("table_cell") if cells is not None else []
+        out.append(
+            {
+                "columns": int(cc.atoms[1].text) if cc is not None and len(cc.atoms) > 1 else 0,
+                "rows": len(rh.atoms) - 1 if rh is not None else 0,
+                "cell_count": len(cell_list),
+            }
+        )
+    return out
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def add_netclass_directive(
+    x: float,
+    y: float,
+    netclass: str = "",
+    component_class: str = "",
+    rotation: Literal[0, 90, 180, 270] = 0,
+    length: float = 2.54,
+    shape: Literal["round", "diamond", "rectangle", "dot"] = "round",
+    schematic_path: str = SCH_PATH,
+) -> dict:
+    """Add a native KiCad 9/10 (netclass_flag ...) directive marker on a wire or rule area.
+
+    Args:
+        x: X position in mm
+        y: Y position in mm
+        netclass: Netclass name property value
+        component_class: Optional Component Class property value
+        rotation: Rotation (0, 90, 180, 270)
+        length: Flag stem length in mm (default 2.54)
+        shape: Flag glyph shape ('round', 'diamond', 'rectangle', 'dot')
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    _check_rotation(rotation)
+    tree, root, page_w, page_h, page_name = _open_sch_cst(schematic_path)
+    sx, sy = _snap(x, SCH_IU_PER_MM), _snap(y, SCH_IU_PER_MM)
+    _bounds_check(sx, sy, page_w, page_h, page_name)
+    uid = _gen_uuid()
+    nc_esc = netclass.replace("\\", "\\\\").replace('"', '\\"')
+    cc_esc = component_class.replace("\\", "\\\\").replace('"', '\\"')
+    node = _cst.parse(
+        f'(netclass_flag ""\n'
+        f"\t\t(length {_num(length, SCH_IU_PER_MM)})\n"
+        f"\t\t(shape {shape})\n"
+        f"\t\t(at {_num(sx, SCH_IU_PER_MM)} {_num(sy, SCH_IU_PER_MM)} {int(rotation)})\n"
+        f"\t\t(effects\n\t\t\t(font\n\t\t\t\t(size 1.27 1.27)\n\t\t\t)\n\t\t\t(justify left bottom)\n\t\t)\n"
+        f'\t\t(uuid "{uid}")\n'
+        f'\t\t(property "Netclass" "{nc_esc}"\n'
+        f"\t\t\t(at {_num(sx, SCH_IU_PER_MM)} {_num(sy - 2.54, SCH_IU_PER_MM)} 0)\n"
+        f"\t\t\t(effects\n\t\t\t\t(font\n\t\t\t\t\t(size 1.27 1.27)\n\t\t\t\t)\n\t\t\t\t(justify left)\n\t\t\t)\n"
+        f"\t\t)\n"
+        f'\t\t(property "Component Class" "{cc_esc}"\n'
+        f"\t\t\t(at {_num(sx, SCH_IU_PER_MM)} {_num(sy - 4.5, SCH_IU_PER_MM)} 0)\n"
+        f"\t\t\t(effects\n\t\t\t\t(font\n\t\t\t\t\t(size 1.27 1.27)\n\t\t\t\t\t(italic yes)\n\t\t\t\t)\n\t\t\t\t(justify left)\n\t\t\t\t(hide yes)\n\t\t\t)\n"
+        f"\t\t)\n"
+        f"\t)".encode("utf-8")
+    ).lists[0]
+    _splice_sch_node(root, "netclass_flag", node)
+    _atomic_write(schematic_path, _cst.serialize(tree))
+    return {"uuid": uid, "x": sx, "y": sy, "netclass": netclass, "component_class": component_class}
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def add_schematic_rule_area(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    netclass: str = "",
+    component_class: str = "",
+    stroke_type: Literal["default", "solid", "dash", "dot", "dash_dot", "dash_dot_dot"] = "dash",
+    stroke_color: str = "",
+    schematic_path: str = SCH_PATH,
+) -> dict:
+    """Add a native KiCad 9/10 (rule_area (polyline ...)) with optional netclass directive.
+
+    Args:
+        x1: First corner X in mm
+        y1: First corner Y in mm
+        x2: Opposite corner X in mm
+        y2: Opposite corner Y in mm
+        netclass: Optional netclass name attached at (x1, y1)
+        component_class: Optional component class attached at (x1, y1)
+        stroke_type: Border line style (default 'dash')
+        stroke_color: Optional border color
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    tree, root, *_ = _open_sch_cst(schematic_path)
+    sx1, sy1 = _snap(x1, SCH_IU_PER_MM), _snap(y1, SCH_IU_PER_MM)
+    sx2, sy2 = _snap(x2, SCH_IU_PER_MM), _snap(y2, SCH_IU_PER_MM)
+    uid = _gen_uuid()
+    node = _cst.parse(
+        f"(rule_area\n\t\t(polyline\n\t\t\t(pts\n"
+        f"\t\t\t\t(xy {_num(sx1, SCH_IU_PER_MM)} {_num(sy1, SCH_IU_PER_MM)})"
+        f" (xy {_num(sx2, SCH_IU_PER_MM)} {_num(sy1, SCH_IU_PER_MM)})"
+        f" (xy {_num(sx2, SCH_IU_PER_MM)} {_num(sy2, SCH_IU_PER_MM)})"
+        f" (xy {_num(sx1, SCH_IU_PER_MM)} {_num(sy2, SCH_IU_PER_MM)})\n"
+        f"\t\t\t)\n\t\t\t(stroke\n\t\t\t\t(width 0)\n\t\t\t\t(type {stroke_type})\n\t\t\t)\n"
+        f"\t\t\t(fill\n\t\t\t\t(type none)\n\t\t\t)\n"
+        f'\t\t\t(uuid "{uid}")\n\t\t)\n\t)'.encode("utf-8")
+    ).lists[0]
+    if stroke_color or stroke_type != "dash":
+        _set_stroke_node(node.find("polyline"), stroke_type=stroke_type, color=stroke_color)
+    _splice_sch_node(root, "rule_area", node)
+    _atomic_write(schematic_path, _cst.serialize(tree))
+
+    flag_info = None
+    if netclass or component_class:
+        flag_info = add_netclass_directive(
+            x=sx1,
+            y=sy1,
+            netclass=netclass,
+            component_class=component_class,
+            schematic_path=schematic_path,
+        )
+    return {"uuid": uid, "x1": sx1, "y1": sy1, "x2": sx2, "y2": sy2, "directive": flag_info}
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def add_bus(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    width: float = 0.0,
+    color: str = "",
+    schematic_path: str = SCH_PATH,
+) -> dict:
+    """Add a native KiCad (bus ...) segment to a schematic.
+
+    Args:
+        x1: Start X in mm
+        y1: Start Y in mm
+        x2: End X in mm
+        y2: End Y in mm
+        width: Stroke width in mm (0 = KiCad default)
+        color: Optional bus color
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    tree, root, *_ = _open_sch_cst(schematic_path)
+    sx1, sy1 = _snap(x1, SCH_IU_PER_MM), _snap(y1, SCH_IU_PER_MM)
+    sx2, sy2 = _snap(x2, SCH_IU_PER_MM), _snap(y2, SCH_IU_PER_MM)
+    uid = _gen_uuid()
+    node = _cst.parse(
+        f"(bus\n\t\t(pts\n\t\t\t(xy {_num(sx1, SCH_IU_PER_MM)} {_num(sy1, SCH_IU_PER_MM)})"
+        f" (xy {_num(sx2, SCH_IU_PER_MM)} {_num(sy2, SCH_IU_PER_MM)})\n\t\t)"
+        f"\n\t\t(stroke\n\t\t\t(width {_num(width, SCH_IU_PER_MM)})\n\t\t\t(type default)\n\t\t)"
+        f'\n\t\t(uuid "{uid}")\n\t)'.encode("utf-8")
+    ).lists[0]
+    if color:
+        _set_stroke_node(node, width=width, stroke_type="default", color=color)
+    _splice_sch_node(root, "bus", node)
+    _atomic_write(schematic_path, _cst.serialize(tree))
+    return {"uuid": uid, "x1": sx1, "y1": sy1, "x2": sx2, "y2": sy2}
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def add_bus_entry(
+    x: float,
+    y: float,
+    size_x: float = 2.54,
+    size_y: float = 2.54,
+    schematic_path: str = SCH_PATH,
+) -> dict:
+    """Add a native KiCad (bus_entry ...) diagonal tap connecting a wire to a bus.
+
+    Args:
+        x: Anchor X coordinate in mm
+        y: Anchor Y coordinate in mm
+        size_x: X span in mm (default 2.54)
+        size_y: Y span in mm (default 2.54)
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    tree, root, *_ = _open_sch_cst(schematic_path)
+    sx, sy = _snap(x, SCH_IU_PER_MM), _snap(y, SCH_IU_PER_MM)
+    dx, dy = _snap(size_x, SCH_IU_PER_MM), _snap(size_y, SCH_IU_PER_MM)
+    uid = _gen_uuid()
+    node = _cst.parse(
+        f"(bus_entry\n\t\t(at {_num(sx, SCH_IU_PER_MM)} {_num(sy, SCH_IU_PER_MM)})"
+        f"\n\t\t(size {_num(dx, SCH_IU_PER_MM)} {_num(dy, SCH_IU_PER_MM)})"
+        f"\n\t\t(stroke\n\t\t\t(width 0)\n\t\t\t(type default)\n\t\t)"
+        f'\n\t\t(uuid "{uid}")\n\t)'.encode("utf-8")
+    ).lists[0]
+    _splice_sch_node(root, "bus_entry", node)
+    _atomic_write(schematic_path, _cst.serialize(tree))
+    return {"uuid": uid, "x": sx, "y": sy, "size_x": dx, "size_y": dy}
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def add_bus_alias(
+    name: str,
+    members: list[str],
+    schematic_path: str = SCH_PATH,
+) -> dict:
+    """Create or update a native KiCad (bus_alias "<name>" (members ...)).
+
+    Args:
+        name: Bus alias name (e.g. "LVDS_ADC")
+        members: Ordered list of member signal names
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    if not name or not members:
+        raise ToolError("Bus alias 'name' and at least one member are required.")
+    tree, root, *_ = _open_sch_cst(schematic_path)
+    for existing in list(root.find_all("bus_alias")):
+        if len(existing.atoms) > 1 and existing.atoms[1].text == name:
+            root.remove_child(existing)
+    quoted_members = " ".join(
+        '"' + m.replace("\\", "\\\\").replace('"', '\\"') + '"' for m in members
+    )
+    quoted_name = name.replace("\\", "\\\\").replace('"', '\\"')
+    node = _cst.parse(
+        f'(bus_alias "{quoted_name}"\n\t\t(members {quoted_members})\n\t)'.encode("utf-8")
+    ).lists[0]
+    _splice_sch_node(root, "bus_alias", node)
+    _atomic_write(schematic_path, _cst.serialize(tree))
+    return {"name": name, "members": members}
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def list_bus_aliases(schematic_path: str = SCH_PATH) -> list[dict]:
+    """List all native KiCad (bus_alias ...) definitions in a schematic.
+
+    Args:
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+    """
+    _, root, *_ = _open_sch_cst(schematic_path)
+    out = []
+    for node in root.find_all("bus_alias"):
+        m = node.find("members")
+        out.append(
+            {
+                "name": node.atoms[1].text if len(node.atoms) > 1 else "",
+                "members": [a.text for a in m.atoms[1:]] if m is not None else [],
+            }
+        )
+    return out
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def set_component_variant(
+    reference: str,
+    variant_name: str,
+    dnp: bool | None = None,
+    in_bom: bool | None = None,
+    on_board: bool | None = None,
+    in_pos_files: bool | None = None,
+    exclude_from_sim: bool | None = None,
+    fields: dict[str, str] | None = None,
+    schematic_path: str = SCH_PATH,
+    project_path: str = "",
+) -> str:
+    """Write a KiCad 10 (variant (name ...) ...) override inside a symbol's instances.
+
+    Args:
+        reference: Component reference designator (e.g. "R1")
+        variant_name: Design variant name (e.g. "FOSS", "PRO")
+        dnp: Optional Do-Not-Populate override
+        in_bom: Optional In-BOM override
+        on_board: Optional On-Board override
+        in_pos_files: Optional Include-in-position-files override
+        exclude_from_sim: Optional Exclude-from-simulation override
+        fields: Optional dict of field overrides (e.g. {"Value": "4k7", "MPN": "..."})
+        schematic_path: Path to .kicad_sch file. Optional; omit to use the configured default.
+        project_path: Optional .kicad_pro path for instance matching
+    """
+    _ = project_path
+    if not variant_name:
+        raise ToolError("variant_name is required.")
+    tree, root, *_ = _open_sch_cst(schematic_path)
+    syms = _find_syms_cst(root, reference)
+    if not syms:
+        raise ToolError(f"Component {reference} not found." + _SEE_PLACED)
+
+    v_esc = variant_name.replace("\\", "\\\\").replace('"', '\\"')
+    body_lines = [f'\t\t\t\t\t(variant (name "{v_esc}")']
+    for k, val in (
+        ("dnp", dnp),
+        ("in_bom", in_bom),
+        ("on_board", on_board),
+        ("in_pos_files", in_pos_files),
+        ("exclude_from_sim", exclude_from_sim),
+    ):
+        if val is not None:
+            body_lines.append(f"\t\t\t\t\t\t({k} {'yes' if val else 'no'})")
+    for fk, fv in (fields or {}).items():
+        fk_esc = fk.replace("\\", "\\\\").replace('"', '\\"')
+        fv_esc = fv.replace("\\", "\\\\").replace('"', '\\"')
+        body_lines.append(f'\t\t\t\t\t\t(field (name "{fk_esc}") (value "{fv_esc}"))')
+    body_lines.append("\t\t\t\t\t)")
+    var_node_tpl = _cst.parse("\n".join(body_lines).encode("utf-8")).lists[0]
+
+    updated = 0
+    for sym in syms:
+        inst = sym.find("instances")
+        if inst is None:
+            continue
+        for proj in inst.find_all("project"):
+            for path_n in proj.find_all("path"):
+                for existing in list(path_n.find_all("variant")):
+                    nm = existing.find("name")
+                    if nm is not None and len(nm.atoms) > 1 and nm.atoms[1].text == variant_name:
+                        path_n.remove_child(existing)
+                path_n.append_child(var_node_tpl.copy(), b"\n\t\t\t\t\t")
+                updated += 1
+    if not updated:
+        raise ToolError(f"No (instances (project ... (path ...))) found on {reference}.")
+    _atomic_write(schematic_path, _cst.serialize(tree))
+    return f"Set variant '{variant_name}' on {reference} ({updated} instance path(s))"
 
 
 # ── Entry point ───────────────────────────────────────────────────

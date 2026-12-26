@@ -14,15 +14,16 @@ import inspect
 
 import pytest
 
-from mcp_server_kicad import footprint, pcb, project, schematic, symbol
+from mcp_server_kicad import footprint, ipc, pcb, project, schematic, symbol
 from mcp_server_kicad._shared import _ADDITIVE, _DESTRUCTIVE, _EXPORT, _READ_ONLY
 
 _MODULES = {
     "symbol": symbol,
+    "footprint": footprint,
     "schematic": schematic,
     "pcb": pcb,
-    "footprint": footprint,
     "project": project,
+    "ipc": ipc,
 }
 
 _PRESETS = {
@@ -37,9 +38,9 @@ _PRESETS = {
 _EXPECTED: dict[str, dict[str, list[str]]] = {
     "symbol": {
         "read_only": ["list_lib_symbols", "get_symbol_info"],
-        "additive": ["add_symbol"],
+        "additive": ["add_symbol", "import_symbol_pins_csv"],
         "destructive": ["upgrade_symbol_lib"],
-        "export": ["export_symbol_svg"],
+        "export": ["export_symbol_svg", "export_symbol_pins_csv"],
     },
     "footprint": {
         "read_only": ["list_lib_footprints", "get_footprint_info"],
@@ -61,6 +62,10 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "get_symbol_pins",
             "get_pin_positions",
             "get_net_connections",
+            "list_schematic_groups",
+            "list_schematic_graphics",
+            "list_schematic_tables",
+            "list_bus_aliases",
         ],
         "additive": [
             "place_component",
@@ -79,6 +84,21 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "wire_pins_to_net",
             "connect_pins",
             "no_connect_pin",
+            "set_component_field_placement",
+            "set_component_flags",
+            "set_schematic_wire_style",
+            "set_schematic_text_style",
+            "add_schematic_group",
+            "add_schematic_rectangle",
+            "add_schematic_polyline",
+            "add_schematic_textbox",
+            "add_schematic_table",
+            "add_netclass_directive",
+            "add_schematic_rule_area",
+            "add_bus",
+            "add_bus_entry",
+            "add_bus_alias",
+            "set_component_variant",
         ],
         "destructive": [
             "remove_component",
@@ -89,6 +109,9 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "modify_hierarchical_label",
             "remove_text",
             "remove_no_connect",
+            "repair_schematic_instances",
+            "remove_schematic_group",
+            "remove_schematic_graphic",
         ],
         "export": [
             "run_erc",
@@ -152,6 +175,8 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "list_cross_sheet_nets",
             "get_symbol_instances",
             "get_version",
+            "list_project_netclasses",
+            "list_custom_drc_rules",
         ],
         "additive": [
             "create_project",
@@ -160,6 +185,11 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "add_hierarchical_sheet",
             "add_sheet_pin",
             "annotate_schematic",
+            "set_project_netclass",
+            "manage_design_variants",
+            "place_design_block",
+            "add_custom_drc_rule",
+            "create_jobset",
         ],
         "destructive": [
             "remove_hierarchical_sheet",
@@ -172,7 +202,11 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "duplicate_sheet",
             "flatten_hierarchy",
         ],
-        "export": ["export_hierarchical_netlist", "run_jobset"],
+        "export": ["export_hierarchical_netlist", "run_jobset", "export_design_block"],
+    },
+    "ipc": {
+        "read_only": ["get_kicad_ipc_status"],
+        "additive": ["live_kicad_variant_control"],
     },
 }
 

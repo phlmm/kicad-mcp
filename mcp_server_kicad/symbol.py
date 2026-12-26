@@ -1,5 +1,6 @@
 """KiCad symbol library MCP server."""
 
+import csv
 import math
 from pathlib import Path
 
@@ -275,6 +276,11 @@ def add_symbol(
     pins: list[SymbolPinSpec],
     reference_prefix: str = "U",
     is_power: bool = False,
+    is_local_power: bool = False,
+    hide_pin_names: bool = False,
+    hide_pin_numbers: bool = False,
+    duplicate_pin_numbers_are_jumpers: bool = False,
+    jumper_pin_groups: list[list[str]] | None = None,
     pin_names_offset: float = 0.508,
     in_bom: bool = True,
     on_board: bool = True,
@@ -290,24 +296,32 @@ def add_symbol(
 
     Args:
         name: Symbol name (e.g. "MP4572GQB-P", "TLV75733PDBVR")
-        pins: Pin definitions — list of dicts, each with keys:
+        pins: Pin definitions -- list of dicts, each with keys:
             number (str): pin number, e.g. "1"
             name (str): pin name, e.g. "VIN" ("~" for unnamed)
-            type (str): electrical type — "input", "output", "bidirectional",
+            type (str): electrical type -- "input", "output", "bidirectional",
               "passive", "power_in", "power_out", "tri_state",
               "open_collector", "open_emitter", "unconnected", "free"
             x (float): X position in mm (default 0)
             y (float): Y position in mm (default 0)
             rotation (float): angle 0/90/180/270 (default 0)
             length (float): pin length in mm (default 2.54)
+            shape (str): optional pin graphic shape (default "line")
+            alternates (list[dict]): optional KiCad alternate pin functions
+              [{"name": "SPI1_SCK", "type": "bidirectional", "shape": "line"}]
         reference_prefix: Reference prefix e.g. "U", "R", "C" (default "U")
-        is_power: True for power symbols (default False)
+        is_power: True for global power symbols (default False)
+        is_local_power: True for KiCad 10 local power symbols (default False)
+        hide_pin_names: Hide pin name labels (default False)
+        hide_pin_numbers: Hide pin numbers (default False)
+        duplicate_pin_numbers_are_jumpers: Treat duplicate pin numbers as jumpers
+        jumper_pin_groups: Optional KiCad 10 jumper pin groups e.g. [["1", "2"]]
         pin_names_offset: Pin name label offset in mm (default 0.508)
         in_bom: Include in BOM (default True)
         on_board: Place on board (default True)
         footprint: Default footprint e.g. "Package_SO:SOIC-8" (default "")
         datasheet: Datasheet URL (default "~")
-        rectangles: Optional body rectangle(s) — list of dicts with keys:
+        rectangles: Optional body rectangle(s) -- list of dicts with keys:
             x1, y1, x2, y2 (float): corner coordinates in mm
             fill (str): "none", "background", or "outline" (default "background")
             If omitted, a rectangle is auto-computed from pin positions.
@@ -345,18 +359,48 @@ def add_symbol(
 
     node = _LIB_SYMBOL_TPL.copy()
     node.atoms[1].set_text(name)
-    if not is_power:
-        node.remove_child(node.find("power"))
+    power_node = node.find("power")
+    if is_local_power:
+        power_node.children.append(_cst.Atom(b"local", b" "))
+    elif not is_power:
+        node.remove_child(power_node)
+
+    pin_numbers_anchor = node.find("pin_names")
+    if hide_pin_numbers:
+        pn_node = _cst.parse(b"(pin_numbers\n\t\t\t(hide yes)\n\t\t)").lists[0]
+        node.insert_before(pin_numbers_anchor, pn_node, sep=b"\n\t\t")
+
     pin_names_offset = _snap(pin_names_offset, SCH_IU_PER_MM)
-    if pin_names_offset == _DEFAULT_PIN_NAMES_OFFSET:
+    pn_names = node.find("pin_names")
+    if pin_names_offset == _DEFAULT_PIN_NAMES_OFFSET and not hide_pin_names:
         # KiCad omits the token at its own default; anything else it writes.
-        node.remove_child(node.find("pin_names"))
+        node.remove_child(pn_names)
     else:
-        node.find("pin_names").find("offset").atoms[1].set_text(
-            _num(pin_names_offset, SCH_IU_PER_MM)
-        )
+        if pin_names_offset == _DEFAULT_PIN_NAMES_OFFSET:
+            pn_names.remove_child(pn_names.find("offset"))
+        else:
+            pn_names.find("offset").atoms[1].set_text(_num(pin_names_offset, SCH_IU_PER_MM))
+        if hide_pin_names:
+            pn_names.append_child(_cst.parse(b"(hide yes)").lists[0], b"\n\t\t\t")
+
+    if duplicate_pin_numbers_are_jumpers:
+        dup_node = _cst.parse(b"(duplicate_pin_numbers_are_jumpers yes)").lists[0]
+        node.insert_before(node.find("exclude_from_sim"), dup_node, sep=b"\n\t\t")
+
     node.find("in_bom").atoms[1].set_text("yes" if in_bom else "no")
     node.find("on_board").atoms[1].set_text("yes" if on_board else "no")
+
+    if jumper_pin_groups:
+        jpg_parts = ["(jumper_pin_groups"]
+        for grp in jumper_pin_groups:
+            quoted = " ".join(
+                '"' + str(pnum).replace("\\", "\\\\").replace('"', '\\"') + '"'
+                for pnum in grp
+            )
+            jpg_parts.append(f"\n\t\t\t({quoted})")
+        jpg_parts.append("\n\t\t)")
+        jpg_node = _cst.parse("".join(jpg_parts).encode("utf-8")).lists[0]
+        node.insert_after(node.find("on_board"), jpg_node)
 
     values = {
         "Reference": reference_prefix,
@@ -392,6 +436,8 @@ def add_symbol(
 
     for pin_node, p in zip(_repeat(unit1, unit1.find("pin"), len(pins)), pins):
         pin_node.atoms[1].set_text(p["type"])
+        if p.get("shape"):
+            pin_node.atoms[2].set_text(str(p["shape"]))
         _fill_at(
             pin_node,
             float(p.get("x", 0)),
@@ -402,6 +448,20 @@ def add_symbol(
         pin_node.find("length").atoms[1].set_text(_num(float(p.get("length", 2.54)), SCH_IU_PER_MM))
         pin_node.find("name").atoms[1].set_text(p["name"])
         pin_node.find("number").atoms[1].set_text(p["number"])
+        for alt in p.get("alternates") or []:
+            alt_name = str(alt.get("name", ""))
+            alt_type = str(alt.get("type", p["type"]))
+            alt_shape = str(alt.get("shape", "line"))
+            if alt_name:
+                if alt_type not in _VALID_PIN_TYPES:
+                    raise ToolError(
+                        f"alternate '{alt_name}' on pin {p['number']} has invalid type '{alt_type}'."
+                    )
+                alt_node = _cst.parse(b'(alternate "X" passive line)').lists[0]
+                alt_node.atoms[1].set_text(alt_name)
+                alt_node.atoms[2].set_text(alt_type)
+                alt_node.atoms[3].set_text(alt_shape)
+                pin_node.append_child(alt_node, b"\n\t\t\t\t")
 
     entries = root.find_all("symbol")
     if entries:
@@ -411,6 +471,128 @@ def add_symbol(
     _atomic_write(lib_path, _cst.serialize(tree))
 
     return f"Added symbol '{name}' ({len(pins)} pins) to {symbol_lib_path}"
+
+
+@mcp.tool(annotations=_EXPORT)
+def export_symbol_pins_csv(
+    symbol_name: str,
+    output_csv_path: str,
+    symbol_lib_path: str = SYM_LIB_PATH,
+) -> str:
+    """Export a symbol's pins (including KiCad 10 alternates) to a CSV file.
+
+    Args:
+        symbol_name: Symbol name in the library
+        output_csv_path: Destination CSV path
+        symbol_lib_path: Path to .kicad_sym file. Optional; omit to use the configured default.
+    """
+    _, root = _open_sym_lib(symbol_lib_path)
+    target = next((e for e in root.find_all("symbol") if e.atoms[1].text == symbol_name), None)
+    if target is None:
+        raise ToolError(f"'{symbol_name}' not found in {symbol_lib_path}.")
+
+    rows: list[list[str]] = [
+        ["number", "name", "type", "shape", "x", "y", "rotation", "length", "unit", "alternates"]
+    ]
+    for unit_node in target.find_all("symbol"):
+        unit_label = unit_node.atoms[1].text
+        unit_num = unit_label.rsplit("_", 2)[1] if unit_label.count("_") >= 2 else "1"
+        for pin in unit_node.find_all("pin"):
+            at = pin.find("at")
+            length = pin.find("length")
+            alts = [
+                f"{a.atoms[1].text}:{a.atoms[2].text}:{a.atoms[3].text}"
+                for a in pin.find_all("alternate")
+                if len(a.atoms) >= 4
+            ]
+            rows.append(
+                [
+                    _child_text(pin, "number"),
+                    _child_text(pin, "name"),
+                    pin.atoms[1].text if len(pin.atoms) > 1 else "passive",
+                    pin.atoms[2].text if len(pin.atoms) > 2 else "line",
+                    str(_numish(at.atoms[1].text)) if at is not None else "0",
+                    str(_numish(at.atoms[2].text)) if at is not None else "0",
+                    str(_numish(at.atoms[3].text)) if at is not None and len(at.atoms) > 3 else "0",
+                    str(_numish(length.atoms[1].text)) if length is not None else "2.54",
+                    unit_num,
+                    ";".join(alts),
+                ]
+            )
+
+    out_path = Path(output_csv_path)
+    _ensure_dir(out_path.parent, "parent directory")
+    import io
+
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerows(rows)
+    _atomic_write(out_path, buf.getvalue().encode("utf-8"))
+    return f"Exported {len(rows) - 1} pins of '{symbol_name}' to {out_path}"
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def import_symbol_pins_csv(
+    name: str,
+    csv_path: str,
+    reference_prefix: str = "U",
+    footprint: str = "",
+    datasheet: str = "~",
+    symbol_lib_path: str = SYM_LIB_PATH,
+) -> str:
+    """Create a symbol in a .kicad_sym library from a CSV pin table.
+
+    CSV columns: number,name,type,shape,x,y,rotation,length,unit,alternates
+    where alternates is semicolon-separated 'ALT_NAME:type:shape'.
+
+    Args:
+        name: New symbol name
+        csv_path: Source CSV pin table path
+        reference_prefix: Reference prefix (default "U")
+        footprint: Default footprint
+        datasheet: Datasheet URL
+        symbol_lib_path: Path to .kicad_sym file. Optional; omit to use the configured default.
+    """
+    src = Path(csv_path)
+    if not src.is_file():
+        raise ToolError(f"CSV file not found: {src}")
+    pins: list[dict] = []
+    with open(src, encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            alts = []
+            raw_alts = (row.get("alternates") or "").strip()
+            if raw_alts:
+                for tok in raw_alts.split(";"):
+                    tok = tok.strip()
+                    if not tok:
+                        continue
+                    parts = tok.split(":")
+                    alt_name = parts[0]
+                    alt_type = parts[1] if len(parts) > 1 and parts[1] else row["type"]
+                    alt_shape = parts[2] if len(parts) > 2 and parts[2] else "line"
+                    alts.append({"name": alt_name, "type": alt_type, "shape": alt_shape})
+            p_dict: dict = {
+                "number": row["number"],
+                "name": row["name"],
+                "type": row["type"],
+                "shape": (row.get("shape") or "line").strip() or "line",
+                "x": float(row.get("x") or 0),
+                "y": float(row.get("y") or 0),
+                "rotation": float(row.get("rotation") or 0),
+                "length": float(row.get("length") or 2.54),
+            }
+            if alts:
+                p_dict["alternates"] = alts
+            pins.append(p_dict)
+    return add_symbol(
+        name=name,
+        pins=pins,
+        reference_prefix=reference_prefix,
+        footprint=footprint,
+        datasheet=datasheet,
+        symbol_lib_path=symbol_lib_path,
+    )
 
 
 # ── Export & upgrade (wraps kicad-cli) ────────────────────────────

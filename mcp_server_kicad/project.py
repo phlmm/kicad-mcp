@@ -35,6 +35,7 @@ from mcp_server_kicad._shared import (
     _EXPORT,
     _READ_ONLY,
     SCH_PATH,
+    _apply_project_netclass,
     _atomic_write,
     _ensure_dir,
     _gen_uuid,
@@ -47,6 +48,7 @@ from mcp_server_kicad._shared import (
     _sheet_file_cst,
     _sheet_name_cst,
     _snap_grid,
+    _splice_background_node,
     _sym_property_cst,
     _upsert_root_symbol_instances,
     build_server,
@@ -3137,6 +3139,623 @@ def get_version() -> VersionResult:
     if result.returncode != 0:
         raise ToolError(result.stderr.strip() or f"kicad-cli exited {result.returncode}")
     return VersionResult(version_info=result.stdout.strip())
+
+
+# ---------------------------------------------------------------------------
+# KiCad 10 project netclasses, design variants, design blocks, DRU, jobsets
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def set_project_netclass(
+    project_path: str,
+    name: str,
+    schematic_color: str = "",
+    pcb_color: str = "",
+    wire_width: float | None = None,
+    bus_width: float | None = None,
+    line_style: int | None = None,
+    track_width: float | None = None,
+    clearance: float | None = None,
+    via_diameter: float | None = None,
+    via_drill: float | None = None,
+    diff_pair_width: float | None = None,
+    diff_pair_gap: float | None = None,
+    priority: int | None = None,
+    nets: list[str] | None = None,
+    patterns: list[str] | None = None,
+    net_colors: dict[str, str] | None = None,
+) -> dict:
+    """Create or update a KiCad 9/10 netclass directly in .kicad_pro (no .kicad_pcb required).
+
+    Units follow KiCad's .kicad_pro schema:
+      - wire_width and bus_width are in mils (defaults: 6 and 12).
+      - track_width, clearance, via_diameter, via_drill, diff_pair_* are in mm.
+      - schematic_color and pcb_color accept '#RRGGBB', '#RRGGBBAA', 'rgb(...)', or 'rgba(...)'.
+
+    Args:
+        project_path: Path to .kicad_pro file
+        name: Netclass name (e.g. "PWR_HV_BUS", "HS_LVDS_CLK")
+        schematic_color: Schematic wire/bus color for this netclass
+        pcb_color: PCB ratsnest/net color for this netclass
+        wire_width: Schematic wire width in mils (default 6; power rails often 10..12)
+        bus_width: Schematic bus width in mils (default 12)
+        line_style: Schematic line style (0=solid, 1=dash, 2=dot, 3=dash_dot)
+        track_width: PCB default track width in mm
+        clearance: PCB clearance in mm
+        via_diameter: PCB via outer diameter in mm
+        via_drill: PCB via drill diameter in mm
+        diff_pair_width: PCB diff pair track width in mm
+        diff_pair_gap: PCB diff pair gap in mm
+        priority: Netclass priority (lower wins; Default is 2147483647)
+        nets: Explicit net names to assign via netclass_assignments
+        patterns: Wildcard patterns to append to netclass_patterns (e.g. ["/*LVDS*"])
+        net_colors: Per-net PCB color overrides {net_name: color}
+    """
+    return _apply_project_netclass(
+        Path(project_path).resolve(),
+        name,
+        nets=nets,
+        patterns=patterns,
+        net_colors=net_colors,
+        schematic_color=schematic_color,
+        pcb_color=pcb_color,
+        wire_width=wire_width,
+        bus_width=bus_width,
+        line_style=line_style,
+        track_width=track_width,
+        clearance=clearance,
+        via_diameter=via_diameter,
+        via_drill=via_drill,
+        diff_pair_width=diff_pair_width,
+        diff_pair_gap=diff_pair_gap,
+        priority=priority,
+    )
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def list_project_netclasses(project_path: str) -> dict:
+    """List netclasses, assignments, patterns, and net_colors from a .kicad_pro file.
+
+    Args:
+        project_path: Path to .kicad_pro file
+    """
+    pro_file = _require_kicad_path(project_path, "project")
+    try:
+        pro_data = json.loads(pro_file.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+        raise ToolError(f"Failed to read project file: {exc}") from exc
+    ns = pro_data.get("net_settings") or {}
+    return {
+        "project_path": str(pro_file),
+        "meta": ns.get("meta", {}),
+        "classes": ns.get("classes", []),
+        "netclass_assignments": ns.get("netclass_assignments") or {},
+        "netclass_patterns": ns.get("netclass_patterns") or [],
+        "net_colors": ns.get("net_colors") or {},
+    }
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def manage_design_variants(
+    project_path: str,
+    action: Literal["list", "add", "remove", "rename"],
+    name: str = "",
+    new_name: str = "",
+    description: str = "",
+) -> dict:
+    """Manage KiCad 10 Design Variants in a .kicad_pro project file.
+
+    Args:
+        project_path: Path to .kicad_pro file
+        action: One of 'list', 'add', 'remove', 'rename'
+        name: Variant name (required for add/remove/rename)
+        new_name: Target name (required for rename)
+        description: Optional human-readable description for 'add'
+    """
+    pro_file = _require_kicad_path(project_path, "project")
+    try:
+        pro_data = json.loads(pro_file.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+        raise ToolError(f"Failed to read project file: {exc}") from exc
+
+    sch_cfg = pro_data.setdefault("schematic", {})
+    variants = sch_cfg.setdefault("variants", [])
+    if action == "list":
+        return {"project_path": str(pro_file), "variants": variants}
+
+    if not name:
+        raise ToolError(f"Variant 'name' is required for action='{action}'.")
+
+    def _entry_name(v) -> str:
+        return v.get("name", "") if isinstance(v, dict) else str(v)
+
+    changed = False
+    if action == "add":
+        existing = next((v for v in variants if _entry_name(v) == name), None)
+        if existing is not None:
+            if isinstance(existing, dict) and description:
+                existing["description"] = description
+                changed = True
+        else:
+            variants.append({"name": name, "description": description})
+            changed = True
+    elif action == "remove":
+        kept = [v for v in variants if _entry_name(v) != name]
+        if len(kept) == len(variants):
+            raise ToolError(f"Variant '{name}' not found in {pro_file}.")
+        sch_cfg["variants"] = kept
+        variants = kept
+        changed = True
+    elif action == "rename":
+        if not new_name:
+            raise ToolError("'new_name' is required for action='rename'.")
+        target = next((v for v in variants if _entry_name(v) == name), None)
+        if target is None:
+            raise ToolError(f"Variant '{name}' not found in {pro_file}.")
+        if isinstance(target, dict):
+            target["name"] = new_name
+            if description:
+                target["description"] = description
+        else:
+            idx = variants.index(target)
+            variants[idx] = {"name": new_name, "description": description}
+        changed = True
+    else:
+        raise ToolError(f"Unsupported action '{action}'.")
+
+    if changed:
+        _atomic_write(
+            pro_file,
+            (json.dumps(pro_data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+        )
+    return {"project_path": str(pro_file), "action": action, "variants": variants}
+
+
+def _node_in_bbox(node, bbox: list[float]) -> bool:
+    x1, y1, x2, y2 = min(bbox[0], bbox[2]), min(bbox[1], bbox[3]), max(bbox[0], bbox[2]), max(bbox[1], bbox[3])
+    at = node.find("at")
+    if at is not None and len(at.atoms) >= 3:
+        x, y = float(at.atoms[1].text), float(at.atoms[2].text)
+        return x1 <= x <= x2 and y1 <= y <= y2
+    pts = node.find("pts")
+    if pts is not None:
+        xys = pts.find_all("xy")
+        if xys:
+            return all(
+                x1 <= float(p.atoms[1].text) <= x2 and y1 <= float(p.atoms[2].text) <= y2
+                for p in xys
+            )
+    st, en = node.find("start"), node.find("end")
+    if st is not None and en is not None:
+        return (
+            x1 <= float(st.atoms[1].text) <= x2
+            and y1 <= float(st.atoms[2].text) <= y2
+            and x1 <= float(en.atoms[1].text) <= x2
+            and y1 <= float(en.atoms[2].text) <= y2
+        )
+    return False
+
+
+def _shift_sch_item(node, dx: float, dy: float) -> None:
+    """Translate a schematic CST node and all its child coordinate tokens by (dx, dy)."""
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if cur.head in ("at", "start", "end", "xy") and len(cur.atoms) >= 3:
+            try:
+                nx = _snap(float(cur.atoms[1].text) + dx, SCH_IU_PER_MM)
+                ny = _snap(float(cur.atoms[2].text) + dy, SCH_IU_PER_MM)
+                cur.atoms[1].set_text(_num(nx, SCH_IU_PER_MM))
+                cur.atoms[2].set_text(_num(ny, SCH_IU_PER_MM))
+            except ValueError:
+                pass
+        for ch in cur.lists:
+            stack.append(ch)
+
+
+def _bump_ref_designator(ref: str, offset: int) -> str:
+    if offset == 0:
+        return ref
+    m = re.match(r"^(#?[A-Za-z_]+)(\d+)([A-Za-z]*)$", ref)
+    if not m:
+        return ref
+    prefix, num_s, suffix = m.groups()
+    return f"{prefix}{int(num_s) + offset}{suffix}"
+
+
+@mcp.tool(annotations=_EXPORT)
+def export_design_block(
+    block_dir: str,
+    name: str,
+    description: str = "",
+    keywords: str = "",
+    references: list[str] | None = None,
+    bbox: list[float] | None = None,
+    schematic_path: str = SCH_PATH,
+) -> dict:
+    """Export a sub-circuit into a reusable KiCad 9/10 Design Block (.kicad_block).
+
+    Args:
+        block_dir: Parent directory to create '<name>.kicad_block/' in
+        name: Design block name
+        description: Optional human-readable description
+        keywords: Optional space-separated keywords
+        references: Optional list of component reference designators to include
+        bbox: Optional [x1, y1, x2, y2] mm box to collect items inside
+        schematic_path: Path to source .kicad_sch file. Optional; omit to use the configured default.
+    """
+    _, root, *_ = _open_sch_cst(schematic_path)
+    if not references and not bbox:
+        raise ToolError("Provide 'references' and/or 'bbox' to select items for the design block.")
+
+    ref_set = set(references or [])
+    selected = []
+    lib_ids: set[str] = set()
+    copy_tags = (
+        "symbol",
+        "wire",
+        "bus",
+        "bus_entry",
+        "junction",
+        "no_connect",
+        "label",
+        "global_label",
+        "hierarchical_label",
+        "text",
+        "text_box",
+        "rectangle",
+        "polyline",
+    )
+    for node in root.lists:
+        if node.head not in copy_tags:
+            continue
+        keep = False
+        if node.head == "symbol" and _sym_property_cst(node, "Reference") in ref_set:
+            keep = True
+        elif bbox is not None and _node_in_bbox(node, bbox):
+            keep = True
+        if keep:
+            selected.append(node.copy())
+            if node.head == "symbol":
+                lid = node.find("lib_id")
+                if lid is not None:
+                    lib_ids.add(lid.atoms[1].text)
+                    ln = node.find("lib_name")
+                    if ln is not None:
+                        lib_ids.add(ln.atoms[1].text)
+
+    if not selected:
+        raise ToolError("No schematic items matched the provided references/bbox.")
+
+    blk_tree = _cst.parse(_EMPTY_SCH_TPL)
+    blk_root = blk_tree.lists[0]
+    blk_root.find("uuid").atoms[1].set_text(_gen_uuid())
+    blk_libs = blk_root.find("lib_symbols")
+    src_libs = root.find("lib_symbols")
+    if src_libs is not None:
+        for ls in src_libs.find_all("symbol"):
+            ls_name = ls.atoms[1].text
+            if ls_name in lib_ids or ls_name.split(":")[-1] in {l.split(":")[-1] for l in lib_ids}:
+                blk_libs.append_child(ls.copy(), b"\n\t\t")
+
+    for item in selected:
+        if item.head in ("rectangle", "polyline"):
+            _splice_background_node(blk_root, item)
+        else:
+            _splice_sch_node(blk_root, item.head, item)
+
+    dest_dir = _ensure_dir(Path(block_dir) / f"{name}.kicad_block", "design block directory")
+    sch_out = dest_dir / f"{name}.kicad_sch"
+    meta_out = dest_dir / "design_block.json"
+    _atomic_write(sch_out, _cst.serialize(blk_tree))
+    meta = {
+        "name": name,
+        "description": description,
+        "keywords": keywords,
+        "schematic": sch_out.name,
+        "item_count": len(selected),
+        "lib_ids": sorted(lib_ids),
+    }
+    _atomic_write(meta_out, (json.dumps(meta, indent=2) + "\n").encode("utf-8"))
+    return {
+        "block_path": str(dest_dir),
+        "schematic_path": str(sch_out),
+        "metadata_path": str(meta_out),
+        "item_count": len(selected),
+    }
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def place_design_block(
+    block_path: str,
+    dx: float = 0.0,
+    dy: float = 0.0,
+    ref_offset: int = 0,
+    as_group: bool = True,
+    group_name: str = "",
+    schematic_path: str = SCH_PATH,
+    project_path: str = "",
+) -> dict:
+    """Stamp a reusable KiCad 9/10 Design Block (.kicad_block) into a schematic.
+
+    Args:
+        block_path: Path to '<name>.kicad_block' directory or its '.kicad_sch' file
+        dx: X offset in mm (snapped to 1.27 mm grid)
+        dy: Y offset in mm (snapped to 1.27 mm grid)
+        ref_offset: Integer offset added to numeric reference designators
+        as_group: Wrap all stamped items in a native KiCad 10 (group ...)
+        group_name: Optional custom name for the created group
+        schematic_path: Destination .kicad_sch file. Optional; omit to use the configured default.
+        project_path: Optional .kicad_pro path for instance path resolution
+    """
+    bp = Path(block_path)
+    if bp.is_dir():
+        sch_src = next(iter(sorted(bp.glob("*.kicad_sch"))), None)
+        if sch_src is None:
+            raise ToolError(f"No .kicad_sch found inside design block directory {bp}.")
+        block_stem = bp.stem
+    else:
+        sch_src = _require_kicad_path(block_path, "design block schematic")
+        block_stem = sch_src.stem
+
+    blk_tree, blk_root, *_ = _open_sch_cst(str(sch_src))
+    dst_tree, dst_root, *_ = _open_sch_cst(schematic_path)
+    dx_s = _snap_grid(dx)
+    dy_s = _snap_grid(dy)
+
+    existing_refs = {
+        _sym_property_cst(s, "Reference")
+        for s in dst_root.find_all("symbol")
+        if _sym_property_cst(s, "Reference")
+    }
+    dst_libs = dst_root.find("lib_symbols")
+    if dst_libs is None:
+        dst_libs = _cst.parse(b"(lib_symbols\n)").lists[0]
+        dst_root.insert_after(dst_root.find("paper"), dst_libs)
+    have_libs = {ls.atoms[1].text for ls in dst_libs.find_all("symbol")}
+    blk_libs = blk_root.find("lib_symbols")
+    if blk_libs is not None:
+        for ls in blk_libs.find_all("symbol"):
+            if ls.atoms[1].text not in have_libs:
+                dst_libs.append_child(ls.copy(), b"\n\t\t")
+                have_libs.add(ls.atoms[1].text)
+
+    if project_path:
+        proj_name, sheet_path = _resolve_hierarchy_path(
+            project_path, schematic_path, _node_uuid(dst_root)
+        )
+    else:
+        proj_name = Path(schematic_path).stem
+        sheet_path = f"/{_node_uuid(dst_root)}"
+
+    placed_uuids: list[str] = []
+    placed_refs: list[str] = []
+    copy_tags = (
+        "rectangle",
+        "polyline",
+        "symbol",
+        "wire",
+        "bus",
+        "bus_entry",
+        "junction",
+        "no_connect",
+        "label",
+        "global_label",
+        "hierarchical_label",
+        "text",
+        "text_box",
+    )
+    for node in blk_root.lists:
+        if node.head not in copy_tags:
+            continue
+        item = node.copy()
+        if dx_s or dy_s:
+            _shift_sch_item(item, dx_s, dy_s)
+        new_uuid = _gen_uuid()
+        u_node = item.find("uuid")
+        if u_node is not None and len(u_node.atoms) > 1:
+            u_node.atoms[1].set_text(new_uuid)
+        if item.head == "symbol":
+            for pin_node in item.find_all("pin"):
+                pu = pin_node.find("uuid")
+                if pu is not None and len(pu.atoms) > 1:
+                    pu.atoms[1].set_text(_gen_uuid())
+            old_ref = _sym_property_cst(item, "Reference") or ""
+            new_ref = _bump_ref_designator(old_ref, ref_offset)
+            if new_ref and new_ref in existing_refs:
+                raise ToolError(
+                    f"Reference collision placing design block '{block_stem}': '{new_ref}'"
+                    " already exists. Increase ref_offset and retry."
+                )
+            if new_ref:
+                existing_refs.add(new_ref)
+                placed_refs.append(new_ref)
+                for p in item.find_all("property"):
+                    if p.atoms[1].text == "Reference":
+                        p.atoms[2].set_text(new_ref)
+                        break
+            inst = item.find("instances")
+            if inst is not None:
+                item.remove_child(inst)
+            new_inst = _SYM_INSTANCES_TPL.copy()
+            proj_n = new_inst.find("project")
+            proj_n.atoms[1].set_text(proj_name)
+            path_n = proj_n.find("path")
+            path_n.atoms[1].set_text(sheet_path)
+            path_n.find("reference").atoms[1].set_text(new_ref or old_ref)
+            unit_n = item.find("unit")
+            path_n.find("unit").atoms[1].set_text(
+                unit_n.atoms[1].text if unit_n is not None else "1"
+            )
+            item.append_child(new_inst, b"\n\t\t")
+        placed_uuids.append(new_uuid)
+        if item.head in ("rectangle", "polyline"):
+            _splice_background_node(dst_root, item)
+        else:
+            _splice_sch_node(dst_root, item.head, item)
+
+    created_group = ""
+    if as_group and placed_uuids:
+        created_group = group_name or f"GRP_{block_stem.upper()}"
+        grp_members = " ".join(f'"{u}"' for u in placed_uuids)
+        grp_node = _cst.parse(
+            f'(group "{created_group}"\n\t\t(uuid "{_gen_uuid()}")\n\t\t(members {grp_members})\n\t)'.encode(
+                "utf-8"
+            )
+        ).lists[0]
+        _splice_sch_node(dst_root, "group", grp_node)
+
+    _atomic_write(schematic_path, _cst.serialize(dst_tree))
+    return {
+        "block": block_stem,
+        "placed_items": len(placed_uuids),
+        "placed_refs": placed_refs,
+        "group_name": created_group or None,
+    }
+
+
+def _resolve_dru_path(dru_or_project_path: str) -> Path:
+    p = Path(dru_or_project_path).resolve()
+    if p.suffix == ".kicad_pro":
+        return p.with_suffix(".kicad_dru")
+    return p
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def add_custom_drc_rule(
+    dru_or_project_path: str,
+    rule_name: str,
+    condition: str,
+    constraints: list[dict],
+    layer: str = "",
+    severity: str = "",
+) -> str:
+    """Create or update a KiCad .kicad_dru custom DRC rule (version 1 syntax).
+
+    Args:
+        dru_or_project_path: Path to .kicad_dru or sibling .kicad_pro file
+        rule_name: Unique rule name (e.g. "hv_clearance")
+        condition: KiCad DRC condition expression (e.g. "(A.NetClass == 'PWR_HV_BUS')")
+        constraints: List of dicts, e.g. [{"type": "clearance", "min": "1.2mm"}]
+        layer: Optional layer filter (e.g. "outer", "inner", "F.Cu")
+        severity: Optional severity ("error", "warning", "ignore", "exclusion")
+    """
+    if not rule_name or not condition or not constraints:
+        raise ToolError("rule_name, condition, and at least one constraint are required.")
+    dru_path = _resolve_dru_path(dru_or_project_path)
+    _ensure_dir(dru_path.parent, "parent directory")
+
+    lines = [f'(rule "{rule_name}"']
+    if layer:
+        lines.append(f"\t(layer {layer})")
+    if severity:
+        lines.append(f"\t(severity {severity})")
+    esc_cond = condition.replace("\\", "\\\\").replace('"', '\\"')
+    lines.append(f'\t(condition "{esc_cond}")')
+    for c in constraints:
+        ctype = c.get("type")
+        if not ctype:
+            raise ToolError(f"Constraint missing 'type': {c}")
+        parts = [f"(constraint {ctype}"]
+        for k in ("min", "opt", "max"):
+            if k in c and c[k] is not None:
+                parts.append(f"({k} {c[k]})")
+        if c.get("disallow"):
+            vals = c["disallow"] if isinstance(c["disallow"], list) else [c["disallow"]]
+            lines.append("\t(constraint disallow " + " ".join(str(v) for v in vals) + ")")
+            continue
+        lines.append("\t" + " ".join(parts) + ")")
+    lines.append(")")
+    block = "\n".join(lines)
+
+    if dru_path.exists():
+        raw = dru_path.read_text(encoding="utf-8")
+        tree = _cst.parse(raw.encode("utf-8"))
+        root = tree
+        existing = next(
+            (n for n in root.find_all("rule") if len(n.atoms) > 1 and n.atoms[1].text == rule_name),
+            None,
+        )
+        new_node = _cst.parse(block.encode("utf-8")).lists[0]
+        if existing is not None:
+            new_node.sep = existing.sep
+            root.children[root.children.index(existing)] = new_node
+            out_bytes = _cst.serialize(tree)
+        else:
+            out_bytes = (raw.rstrip() + "\n\n" + block + "\n").encode("utf-8")
+    else:
+        out_bytes = ("(version 1)\n\n" + block + "\n").encode("utf-8")
+
+    _atomic_write(dru_path, out_bytes)
+    return f"Saved custom DRC rule '{rule_name}' to {dru_path}"
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def list_custom_drc_rules(dru_or_project_path: str) -> list[dict]:
+    """List custom DRC rules defined in a .kicad_dru file.
+
+    Args:
+        dru_or_project_path: Path to .kicad_dru or sibling .kicad_pro file
+    """
+    dru_path = _resolve_dru_path(dru_or_project_path)
+    if not dru_path.exists():
+        return []
+    tree = _cst.parse(dru_path.read_bytes())
+    out = []
+    for node in tree.find_all("rule"):
+        cond = node.find("condition")
+        layer = node.find("layer")
+        sev = node.find("severity")
+        out.append(
+            {
+                "name": node.atoms[1].text if len(node.atoms) > 1 else "",
+                "layer": layer.atoms[1].text if layer is not None and len(layer.atoms) > 1 else None,
+                "severity": sev.atoms[1].text if sev is not None and len(sev.atoms) > 1 else None,
+                "condition": cond.atoms[1].text if cond is not None and len(cond.atoms) > 1 else "",
+                "constraint_count": len(node.find_all("constraint")),
+            }
+        )
+    return out
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def create_jobset(
+    jobset_path: str,
+    outputs: list[dict],
+    description: str = "",
+) -> str:
+    """Create a KiCad 9/10 .kicad_jobset JSON file.
+
+    Args:
+        jobset_path: Destination .kicad_jobset file path
+        outputs: List of jobset output definitions matching KiCad's jobset schema
+        description: Optional human-readable description
+    """
+    p = Path(jobset_path)
+    _ensure_dir(p.parent, "parent directory")
+    jobs = []
+    for idx, item in enumerate(outputs):
+        job_id = str(item.get("id") or f"job-{idx + 1}")
+        job_type = str(item.get("type") or "")
+        if not job_type:
+            raise ToolError(f"outputs[{idx}] missing required 'type'.")
+        jobs.append(
+            {
+                "description": str(item.get("description", job_type)),
+                "id": job_id,
+                "settings": item.get("settings", {}),
+                "type": job_type,
+            }
+        )
+    data = {
+        "jobs": jobs,
+        "meta": {"version": 0},
+        "outputs": outputs,
+        "settings": {"description": description},
+    }
+    _atomic_write(p, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
+    return f"Created jobset with {len(jobs)} job(s) at {p}"
 
 
 # ── Entry point ───────────────────────────────────────────────────
