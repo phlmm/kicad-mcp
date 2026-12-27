@@ -34,6 +34,7 @@ from mcp_server_kicad._shared import (
     _DESTRUCTIVE,
     _EXPORT,
     _READ_ONLY,
+    PCB_PATH,
     SCH_PATH,
     _apply_project_netclass,
     _atomic_write,
@@ -3374,8 +3375,13 @@ def export_design_block(
     references: list[str] | None = None,
     bbox: list[float] | None = None,
     schematic_path: str = SCH_PATH,
+    pcb_path: str = "",
 ) -> dict:
     """Export a sub-circuit into a reusable KiCad 9/10 Design Block (.kicad_block).
+
+    When ``pcb_path`` is supplied, also writes a coordinated ``<name>.kicad_pcb``
+    containing the matched footprints and any enclosed tracks, arcs, vias, and zones
+    shifted relative to the block origin.
 
     Args:
         block_dir: Parent directory to create '<name>.kicad_block/' in
@@ -3385,6 +3391,7 @@ def export_design_block(
         references: Optional list of component reference designators to include
         bbox: Optional [x1, y1, x2, y2] mm box to collect items inside
         schematic_path: Path to source .kicad_sch file. Optional; omit to use the configured default.
+        pcb_path: Optional source .kicad_pcb file for coordinated schematic+PCB design blocks.
     """
     _, root, *_ = _open_sch_cst(schematic_path)
     if not references and not bbox:
@@ -3450,20 +3457,213 @@ def export_design_block(
     sch_out = dest_dir / f"{name}.kicad_sch"
     meta_out = dest_dir / "design_block.json"
     _atomic_write(sch_out, _cst.serialize(blk_tree))
+    pcb_out_str: str | None = None
+    pcb_items_exported = 0
+    if pcb_path:
+        from mcp_server_kicad import pcb as _pcb_mod
+
+        pcb_file = _require_kicad_path(pcb_path, "board")
+        _, src_pcb_root, _ = _pcb_mod._open_pcb_cst(str(pcb_file))
+        sel_fps = []
+        for fp in src_pcb_root.find_all("footprint"):
+            ref = _pcb_mod._fp_prop_cst(fp, "Reference")
+            if ref in ref_set:
+                sel_fps.append(fp.copy())
+        if sel_fps:
+            xs = [float(fp.find("at").atoms[1].text) for fp in sel_fps if fp.find("at") is not None]
+            ys = [float(fp.find("at").atoms[2].text) for fp in sel_fps if fp.find("at") is not None]
+            ox, oy = min(xs), min(ys)
+            x1_b, y1_b, x2_b, y2_b = min(xs) - 3.0, min(ys) - 3.0, max(xs) + 3.0, max(ys) + 3.0
+            blk_pcb_tree = _cst.parse(_pcb_mod._EMPTY_PCB_K10_TPL)
+            blk_pcb_root = blk_pcb_tree.lists[0]
+            # Copy layer table from source board so inner layers match
+            src_lyrs = src_pcb_root.find("layers")
+            dst_lyrs = blk_pcb_root.find("layers")
+            if src_lyrs is not None and dst_lyrs is not None:
+                blk_pcb_root.children[blk_pcb_root.children.index(dst_lyrs)] = src_lyrs.copy()
+            for fp in sel_fps:
+                at = fp.find("at")
+                nx = float(at.atoms[1].text) - ox
+                ny = float(at.atoms[2].text) - oy
+                _pcb_mod._fp_translate(fp, _pcb_mod._num(nx, _pcb_mod.PCB_IU_PER_MM), _pcb_mod._num(ny, _pcb_mod.PCB_IU_PER_MM), 10)
+                _pcb_mod._splice_after(blk_pcb_root, fp, ("footprint",), _pcb_mod._PCB_TAIL_HEADS)
+                pcb_items_exported += 1
+            for item in src_pcb_root.lists:
+                if item.head == "segment" or item.head == "arc":
+                    st, en = item.find("start"), item.find("end")
+                    if st is None or en is None:
+                        continue
+                    sx, sy = float(st.atoms[1].text), float(st.atoms[2].text)
+                    ex, ey = float(en.atoms[1].text), float(en.atoms[2].text)
+                    if x1_b <= sx <= x2_b and y1_b <= sy <= y2_b and x1_b <= ex <= x2_b and y1_b <= ey <= y2_b:
+                        cp = item.copy()
+                        cp.find("start").atoms[1].set_text(_pcb_mod._num(sx - ox, _pcb_mod.PCB_IU_PER_MM))
+                        cp.find("start").atoms[2].set_text(_pcb_mod._num(sy - oy, _pcb_mod.PCB_IU_PER_MM))
+                        cp.find("end").atoms[1].set_text(_pcb_mod._num(ex - ox, _pcb_mod.PCB_IU_PER_MM))
+                        cp.find("end").atoms[2].set_text(_pcb_mod._num(ey - oy, _pcb_mod.PCB_IU_PER_MM))
+                        md = cp.find("mid")
+                        if md is not None:
+                            mx, my = float(md.atoms[1].text), float(md.atoms[2].text)
+                            md.atoms[1].set_text(_pcb_mod._num(mx - ox, _pcb_mod.PCB_IU_PER_MM))
+                            md.atoms[2].set_text(_pcb_mod._num(my - oy, _pcb_mod.PCB_IU_PER_MM))
+                        _pcb_mod._splice_pcb_node(blk_pcb_root, cp)
+                        pcb_items_exported += 1
+                elif item.head == "via":
+                    at = item.find("at")
+                    if at is None:
+                        continue
+                    vx, vy = float(at.atoms[1].text), float(at.atoms[2].text)
+                    if x1_b <= vx <= x2_b and y1_b <= vy <= y2_b:
+                        cp = item.copy()
+                        cp.find("at").atoms[1].set_text(_pcb_mod._num(vx - ox, _pcb_mod.PCB_IU_PER_MM))
+                        cp.find("at").atoms[2].set_text(_pcb_mod._num(vy - oy, _pcb_mod.PCB_IU_PER_MM))
+                        _pcb_mod._splice_pcb_node(blk_pcb_root, cp)
+                        pcb_items_exported += 1
+                elif item.head == "zone":
+                    pts = _pcb_mod._zone_pts(item)
+                    if pts and all(x1_b <= px <= x2_b and y1_b <= py <= y2_b for px, py in pts):
+                        cp = item.copy()
+                        for poly in cp.find_all("polygon"):
+                            pnd = poly.find("pts")
+                            if pnd is not None:
+                                for xy in pnd.find_all("xy"):
+                                    xy.atoms[1].set_text(_pcb_mod._num(float(xy.atoms[1].text) - ox, _pcb_mod.PCB_IU_PER_MM))
+                                    xy.atoms[2].set_text(_pcb_mod._num(float(xy.atoms[2].text) - oy, _pcb_mod.PCB_IU_PER_MM))
+                        for fp_poly in list(cp.find_all("filled_polygon")):
+                            cp.remove_child(fp_poly)
+                        _pcb_mod._splice_pcb_zone(blk_pcb_root, cp)
+                        pcb_items_exported += 1
+            pcb_out = dest_dir / f"{name}.kicad_pcb"
+            _atomic_write(pcb_out, _cst.serialize(blk_pcb_tree))
+            pcb_out_str = str(pcb_out)
     meta = {
         "name": name,
         "description": description,
         "keywords": keywords,
         "schematic": sch_out.name,
+        "pcb": Path(pcb_out_str).name if pcb_out_str else None,
         "item_count": len(selected),
+        "pcb_item_count": pcb_items_exported,
         "lib_ids": sorted(lib_ids),
     }
     _atomic_write(meta_out, (json.dumps(meta, indent=2) + "\n").encode("utf-8"))
     return {
         "block_path": str(dest_dir),
         "schematic_path": str(sch_out),
+        "pcb_path": pcb_out_str,
         "metadata_path": str(meta_out),
         "item_count": len(selected),
+        "pcb_item_count": pcb_items_exported,
+    }
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def place_pcb_design_block(
+    block_path: str,
+    dx: float = 0.0,
+    dy: float = 0.0,
+    ref_offset: int = 0,
+    as_group: bool = True,
+    group_name: str = "",
+    pcb_path: str = PCB_PATH,
+) -> dict:
+    """Stamp a KiCad 10 PCB design block (.kicad_block/<name>.kicad_pcb) onto a board."""
+    from mcp_server_kicad import pcb as _pcb_mod
+
+    bp = Path(block_path)
+    if bp.is_dir():
+        pcb_src = next(iter(sorted(bp.glob("*.kicad_pcb"))), None)
+        if pcb_src is None:
+            raise ToolError(f"No .kicad_pcb found inside design block directory {bp}.")
+        block_stem = bp.stem
+    else:
+        pcb_src = _require_kicad_path(str(bp), "design block pcb")
+        block_stem = pcb_src.stem
+
+    _, blk_root, _ = _pcb_mod._open_pcb_cst(str(pcb_src))
+    dst_tree, dst_root, dst_key = _pcb_mod._open_pcb_cst(pcb_path)
+    existing_refs = {_pcb_mod._fp_prop_cst(fp, "Reference") for fp in dst_root.find_all("footprint")}
+    placed_uuids: list[str] = []
+    placed_refs: list[str] = []
+    placed_items = 0
+
+    for fp in blk_root.find_all("footprint"):
+        item = fp.copy()
+        _pcb_mod._regen_uuids(item)
+        old_ref = _pcb_mod._fp_prop_cst(item, "Reference")
+        new_ref = _bump_ref_designator(old_ref, ref_offset) if old_ref else old_ref
+        if new_ref and new_ref in existing_refs:
+            raise ToolError(
+                f"Reference collision placing PCB design block '{block_stem}': '{new_ref}'"
+                " already exists. Increase ref_offset and retry."
+            )
+        if new_ref:
+            _pcb_mod._set_fp_property(item, "Reference", new_ref)
+            existing_refs.add(new_ref)
+            placed_refs.append(new_ref)
+        at = item.find("at")
+        if at is not None:
+            nx = float(at.atoms[1].text) + dx
+            ny = float(at.atoms[2].text) + dy
+            _pcb_mod._fp_translate(item, _pcb_mod._num(nx, _pcb_mod.PCB_IU_PER_MM), _pcb_mod._num(ny, _pcb_mod.PCB_IU_PER_MM), _pcb_mod._board_major(dst_root))
+        u_node = item.find("uuid")
+        if u_node is not None and len(u_node.atoms) > 1:
+            placed_uuids.append(u_node.atoms[1].text)
+        _pcb_mod._splice_after(dst_root, item, ("footprint",), _pcb_mod._PCB_TAIL_HEADS)
+        placed_items += 1
+
+    for src_item in blk_root.lists:
+        if src_item.head in ("segment", "arc", "via", "zone"):
+            item = src_item.copy()
+            u_node = item.find("uuid")
+            new_u = _gen_uuid()
+            if u_node is not None and len(u_node.atoms) > 1:
+                u_node.atoms[1].set_text(new_u)
+            if item.head in ("segment", "arc"):
+                for k in ("start", "mid", "end"):
+                    pt = item.find(k)
+                    if pt is not None:
+                        pt.atoms[1].set_text(_pcb_mod._num(float(pt.atoms[1].text) + dx, _pcb_mod.PCB_IU_PER_MM))
+                        pt.atoms[2].set_text(_pcb_mod._num(float(pt.atoms[2].text) + dy, _pcb_mod.PCB_IU_PER_MM))
+                _pcb_mod._splice_pcb_node(dst_root, item)
+            elif item.head == "via":
+                at = item.find("at")
+                if at is not None:
+                    at.atoms[1].set_text(_pcb_mod._num(float(at.atoms[1].text) + dx, _pcb_mod.PCB_IU_PER_MM))
+                    at.atoms[2].set_text(_pcb_mod._num(float(at.atoms[2].text) + dy, _pcb_mod.PCB_IU_PER_MM))
+                _pcb_mod._splice_pcb_node(dst_root, item)
+            elif item.head == "zone":
+                for poly in item.find_all("polygon"):
+                    pnd = poly.find("pts")
+                    if pnd is not None:
+                        for xy in pnd.find_all("xy"):
+                            xy.atoms[1].set_text(_pcb_mod._num(float(xy.atoms[1].text) + dx, _pcb_mod.PCB_IU_PER_MM))
+                            xy.atoms[2].set_text(_pcb_mod._num(float(xy.atoms[2].text) + dy, _pcb_mod.PCB_IU_PER_MM))
+                for fp_poly in list(item.find_all("filled_polygon")):
+                    item.remove_child(fp_poly)
+                _pcb_mod._splice_pcb_zone(dst_root, item)
+            placed_uuids.append(new_u)
+            placed_items += 1
+
+    created_group = ""
+    if as_group and placed_uuids:
+        created_group = group_name or f"GRP_{block_stem.upper()}"
+        grp_members = " ".join(f'"{u}"' for u in placed_uuids)
+        gnode = _cst.parse(
+            f'(group "{created_group}"\n\t\t(uuid "{_gen_uuid()}")\n\t\t(members {grp_members})\n\t)'.encode("utf-8")
+        ).lists[0]
+        gnode.sep = b"\n\t"
+        emb = dst_root.find("embedded_fonts")
+        idx = dst_root.children.index(emb) if emb is not None else len(dst_root.children)
+        dst_root.children.insert(idx, gnode)
+
+    _pcb_mod._BOARD_CACHE.pop(dst_key, None)
+    _atomic_write(dst_key, _cst.serialize(dst_tree))
+    return {
+        "block": block_stem,
+        "placed_items": placed_items,
+        "placed_refs": placed_refs,
+        "group_name": created_group or None,
     }
 
 
@@ -4296,6 +4496,9 @@ def set_project_board_design_rules(
     min_microvia_diameter: float = 0.20,
     min_microvia_drill: float = 0.10,
     solder_mask_min_width: float = 0.08,
+    enable_global_teardrops: bool | None = None,
+    diff_pair_dimensions: list[dict] | None = None,
+    creepage_severity: str = "error",
 ) -> dict:
     """Configure KiCad 10 board.design_settings.rules in a .kicad_pro file atomically.
 
@@ -4336,6 +4539,8 @@ def set_project_board_design_rules(
     rules.update(updates)
     rsev = ds.setdefault("rule_severities", {})
     rsev["missing_courtyard"] = "error"
+    if creepage_severity:
+        rsev["creepage"] = creepage_severity
     # DFA-08 resizes silkscreen text to 0.80/0.15 mm and DFA-09 syncs native KiCad 10
     # variant overrides, which intentionally differs from stock 1.00 mm library footprints.
     rsev["lib_footprint_mismatch"] = "ignore"
@@ -4346,6 +4551,25 @@ def set_project_board_design_rules(
     if solder_mask_min_width is not None:
         ds.setdefault("defaults", {})
         ds["solder_mask_min_width"] = float(solder_mask_min_width)
+    if enable_global_teardrops is not None:
+        ds["teardrop_options"] = [
+            {
+                "td_onpthpad": bool(enable_global_teardrops),
+                "td_onroundshapesonly": False,
+                "td_onsmdpad": bool(enable_global_teardrops),
+                "td_ontrackend": bool(enable_global_teardrops),
+                "td_onvia": bool(enable_global_teardrops),
+            }
+        ]
+    if diff_pair_dimensions is not None:
+        ds["diff_pair_dimensions"] = [
+            {
+                "gap": float(d.get("gap", 0.0)),
+                "via_gap": float(d.get("via_gap", 0.0)),
+                "width": float(d.get("width", 0.0)),
+            }
+            for d in diff_pair_dimensions
+        ]
     _atomic_write(
         pro_file,
         (json.dumps(pro_data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),

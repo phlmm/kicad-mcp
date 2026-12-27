@@ -61,6 +61,26 @@ This cloned fork of `mcp-server-kicad` (`GPL-3.0-or-later`, preserving `LICENSE`
 - `add_custom_drc_rule` / `list_custom_drc_rules`: `.kicad_dru` `(version 1)` authoring.
 - `create_jobset`: `.kicad_jobset` JSON authoring verified with `run_jobset`.
 
-### 7. Live KiCad 10 IPC API Bridge (`ipc.py`)
+### 7. KiCad 10 Hybrid Routing, Zones, Via Padstacks, Multichannel, Annotations & Full-Copper 3D (`pcb.py`, `project.py`)
+- `add_trace`, `add_via`, `add_arc_trace`: native segments, vias, and curved `(arc ...)` traces with `locked: bool = False`. `list_pcb_traces`, `set_trace_width`, and `remove_traces` handle both segments and arcs.
+- `add_copper_zone`: extended with `name`, `pad_connection` (`"thermal" | "solid" | "thru_hole_only" | "none"`), `island_removal_mode` (`"always" | "never" | "area"`), `min_island_area_mm2`, and `locked`.
+- `add_zone_cutout` / `remove_pcb_zone` / `clear_zone_fills`: copper cutout holes (`ZONE::NewHole`), selective zone deletion, and fill stripping.
+- `lock_pcb_items`: set/clear KiCad 10 `(locked yes)` on tracks, vias, and/or zones by net list, regex pattern, and/or layer.
+- `get_net_lengths`: routed 2D copper + via-barrel Z lengths per net and differential intra-pair skew (`mm` and `ps`).
+- `add_diff_pair_trace`: constant-gap parallel differential routing along waypoints with miter/bevel corner handling.
+- `tune_net_length`: orthogonal trombone/accordion serpentine meander splicing supporting physical length (`target_length_mm`) and KiCad 10 time-domain delay (`target_delay_ps`).
+- `add_pcb_polygon`: native KiCad 10 `(gr_poly ...)` on any layer (e.g., `F.Mask`/`B.Mask` soldermask opening windows).
+- `configure_via_tenting` / `list_pcb_vias` / `remove_vias`: targeted `(tenting ...)`, `(plugging ...)`, `(remove_unused_layers ...)`, `(keep_end_layers ...)`, `(free ...)`, and `(zone_layer_connections ...)` padstack overrides; `remove_vias` protects Type-VII and locked vias by default.
+- `add_via_stitching` / `add_guard_ring`: DRC-safe perimeter/grid via stitching and closed metrology guard rings with optional stitching vias and `F.Mask`/`B.Mask` opening windows.
+- `add_pcb_rule_area`: named KiCad 10 rule area usable by `.kicad_dru` `A.insideArea('<name>')` plus optional `placement_sheetname` for multichannel placement areas.
+- `repeat_pcb_channel_layout`: replicate placement, tracks, arcs, vias, and zones across identical channels with automatic pad-net remapping.
+- `set_pcb_component_classes` / `set_net_tie_pad_groups`: native KiCad 10 `(component_classes ...)` and `(net_tie_pad_groups ...)` (on placed footprints or `.kicad_mod` files).
+- `add_pcb_dimension` / `add_pcb_textbox` / `remove_pcb_graphics`: native aligned `(dimension ...)`, `(gr_text_box ...)`, and graphic cleanup.
+- `configure_pcb_teardrops`: native KiCad 10 `(teardrops ...)` on pads/vias plus optional `(zone_connect 0|1|2|3)` override.
+- `export_3d` (extended with `stpz`, `3dpdf`, `brep`, `xao`, `include_tracks`, `include_pads`, `include_zones`, `include_inner_copper`, `include_silkscreen`, `include_soldermask`, `fuse_shapes`, `cut_vias_in_body`, `fill_all_vias`, `no_components`, `board_only`, `component_filter`, `net_filter`), `export_pcb_stats` (JSON board/copper/drill stats), variant `export_gerbers` (with tenting/report/separate-TH drill options), and `run_drc` (`define_vars`, `include_exclusions`).
+- `export_design_block` (optional `pcb_path` for coordinated `.kicad_block/<name>.kicad_pcb`) / `place_pcb_design_block`, and `set_project_board_design_rules` (`enable_global_teardrops`, `diff_pair_dimensions`, `creepage_severity`).
+
+### 8. Live KiCad 10 IPC API Bridge (`ipc.py`)
 - `get_kicad_ipc_status`: lazy `kipy` probe; reports live editor state or clean headless status without crashing.
 - `live_kicad_variant_control`: control active/saved variants in a live KiCad 10 GUI session via `kipy.variants.VariantsCommandHandler`.
+- `live_kicad_board_control`: inspect board summary, selection, or save an open KiCad 10 board via `kipy`.

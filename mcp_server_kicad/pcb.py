@@ -2066,7 +2066,7 @@ def _filter_segments_cst(root, net_name, layer, x_min, y_min, x_max, y_max) -> l
         _resolve_layer_cst(root, layer)
     result = []
     for item in root.lists:
-        if item.head != "segment":
+        if item.head not in ("segment", "arc"):
             continue
         if net_num is not None and _item_net_number(item.find("net"), name_to_num) != net_num:
             continue
@@ -2206,6 +2206,22 @@ def list_pcb_traces(pcb_path: str = PCB_PATH) -> list[TraceSegmentItem]:
                     type="segment",
                     start_x=float(start.atoms[1].text),
                     start_y=float(start.atoms[2].text),
+                    end_x=float(end.atoms[1].text),
+                    end_y=float(end.atoms[2].text),
+                    width=float(item.find("width").atoms[1].text),
+                    layer=item.find("layer").atoms[1].text,
+                    net=_item_net_number(item.find("net"), name_to_num),
+                )
+            )
+        elif item.head == "arc":
+            start, mid, end = item.find("start"), item.find("mid"), item.find("end")
+            items.append(
+                TraceSegmentItem(
+                    type="arc",
+                    start_x=float(start.atoms[1].text),
+                    start_y=float(start.atoms[2].text),
+                    mid_x=float(mid.atoms[1].text),
+                    mid_y=float(mid.atoms[2].text),
                     end_x=float(end.atoms[1].text),
                     end_y=float(end.atoms[2].text),
                     width=float(item.find("width").atoms[1].text),
@@ -3143,6 +3159,7 @@ def add_trace(
     width: float = 0.25,
     layer: str = "F.Cu",
     net: int = 0,
+    locked: bool = False,
     pcb_path: str = PCB_PATH,
 ) -> str:
     """Add a trace segment between two points.
@@ -3159,6 +3176,7 @@ def add_trace(
             format or older that has no net table. A KiCad 10 board holds nets by name and
             its numbers are derived from where each net first appears, so read
             list_pcb_nets again after an edit.
+        locked: When True, emit KiCad 10 (locked yes) on the segment.
         pcb_path: Path to .kicad_pcb file. Optional; omit to use the configured default.
     """
     x1, y1, x2, y2, width = (_snap(v, PCB_IU_PER_MM) for v in (x1, y1, x2, y2, width))
@@ -3173,6 +3191,8 @@ def add_trace(
     end.atoms[2].set_text(_num(y2, PCB_IU_PER_MM))
     node.find("width").atoms[1].set_text(_num(width, PCB_IU_PER_MM))
     node.find("layer").atoms[1].set_text(layer)
+    if locked:
+        _set_node_locked(node, True)
     _set_item_net(node, root, net)
     node.find("uuid").atoms[1].set_text(_gen_uuid())
     _splice_pcb_node(root, node)
@@ -3189,6 +3209,7 @@ def add_via(
     net: int = 0,
     layers: list[str] | None = None,
     ipc4761_type: Literal["default", "tented", "type_vii_filled_capped"] = "default",
+    locked: bool = False,
     pcb_path: str = PCB_PATH,
 ) -> str:
     """Add a via at a position.
@@ -3204,6 +3225,8 @@ def add_via(
             its numbers are derived from where each net first appears, so read
             list_pcb_nets again after an edit.
         layers: Via layers (default: ["F.Cu", "B.Cu"])
+        ipc4761_type: IPC-4761 via treatment ("default", "tented", "type_vii_filled_capped")
+        locked: When True, emit KiCad 10 (locked yes) on the via.
         pcb_path: Path to .kicad_pcb file. Optional; omit to use the configured default.
     """
     x, y, size, drill = (_snap(v, PCB_IU_PER_MM) for v in (x, y, size, drill))
@@ -3226,6 +3249,8 @@ def add_via(
         a.sep = b" "
         a.set_text(name)
         layers_node.children.append(a)
+    if locked:
+        _set_node_locked(node, True)
     _set_item_net(node, root, net)
     _apply_ipc4761_via(node, ipc4761_type)
     node.find("uuid").atoms[1].set_text(_gen_uuid())
@@ -3317,6 +3342,11 @@ def add_copper_zone(
     thermal_gap: float = 0.5,
     thermal_bridge_width: float = 0.5,
     priority: int = 0,
+    pad_connection: Literal["thermal", "solid", "thru_hole_only", "none"] | None = None,
+    locked: bool = False,
+    name: str = "",
+    island_removal_mode: Literal["always", "never", "area"] = "always",
+    min_island_area_mm2: float = 10.0,
     pcb_path: str = PCB_PATH,
 ) -> ZoneResult:
     """Create an unfilled copper zone: a ground plane, power plane, or any
@@ -3332,6 +3362,9 @@ def add_copper_zone(
         thermal_gap: Thermal relief gap in mm
         thermal_bridge_width: Thermal relief bridge width in mm
         priority: Zone fill priority (higher fills first)
+        pad_connection: Optional explicit pad connection override ("thermal", "solid",
+            "thru_hole_only", or "none"). Overrides thermal_relief when set.
+        locked: When True, emit KiCad 10 (locked yes) on the zone.
         pcb_path: Path to .kicad_pcb file. Optional; omit to use the configured default.
     """
     if len(corners) < 3:
@@ -3350,17 +3383,37 @@ def add_copper_zone(
     node.find("priority").atoms[1].set_text(str(priority))
     cp = node.find("connect_pads")
     cp.find("clearance").atoms[1].set_text(_num(clearance, PCB_IU_PER_MM))
-    if not thermal_relief:
-        solid = cp.children[0].copy()
-        solid.sep = b" "
-        solid.set_text("yes")
-        cp.children.insert(1, solid)
+    conn_mode = pad_connection if pad_connection is not None else ("thermal" if thermal_relief else "solid")
+    tok_map = {"thermal": None, "solid": "yes", "thru_hole_only": "thru_hole_only", "none": "no"}
+    tok = tok_map[conn_mode]
+    if tok is not None:
+        conn_atom = cp.children[0].copy()
+        conn_atom.sep = b" "
+        conn_atom.set_text(tok)
+        cp.children.insert(1, conn_atom)
     node.find("min_thickness").atoms[1].set_text(_num(min_thickness, PCB_IU_PER_MM))
     fill = node.find("fill")
     fill.find("thermal_gap").atoms[1].set_text(_num(thermal_gap, PCB_IU_PER_MM))
     fill.find("thermal_bridge_width").atoms[1].set_text(_num(thermal_bridge_width, PCB_IU_PER_MM))
+    irm_map = {"always": 0, "never": 1, "area": 2}
+    if island_removal_mode in irm_map:
+        irm_node = _cst.parse(f"(island_removal_mode {irm_map[island_removal_mode]})".encode()).lists[0]
+        fill.append_child(irm_node, b"\n\t\t\t")
+        if island_removal_mode == "area":
+            iam_node = _cst.parse(f"(island_area_min {min_island_area_mm2:g})".encode()).lists[0]
+            fill.append_child(iam_node, b"\n\t\t\t")
+    if name:
+        safe_name = name.replace("\\", "\\\\").replace('"', '\\"')
+        zname_node = _cst.parse(f'(name "{safe_name}")'.encode("utf-8")).lists[0]
+        u_anchor = node.find("uuid")
+        if u_anchor is not None:
+            node.insert_after(u_anchor, zname_node, sep=b"\n\t\t")
+        else:
+            node.insert_after(node.atoms[0], zname_node, sep=b"\n\t\t")
     _fill_zone_polygon(node, corners)
     _set_item_net(node, root, net_num)
+    if locked:
+        _set_node_locked(node, True)
     if _board_version(root) > _NUMERIC_NET_VERSION_MAX:
         node.remove_child(node.find("filled_areas_thickness"))
     _splice_pcb_zone(root, node)
@@ -5021,6 +5074,8 @@ def run_drc(
     output_dir: str = OUTPUT_DIR,
     schematic_parity: bool = False,
     all_track_errors: bool = False,
+    define_vars: dict[str, str] | None = None,
+    include_exclusions: bool = False,
 ) -> DrcResult:
     """Run Design Rules Check (DRC) on a PCB.
 
@@ -5032,6 +5087,8 @@ def run_drc(
             Optional; omit to use the configured default.
         schematic_parity: Run KiCad --schematic-parity check (default False)
         all_track_errors: Report all errors for each track (default False)
+        define_vars: Optional dict of KiCad text variables (--define-var k=v)
+        include_exclusions: Include excluded violations in report when True
     """
     _require_kicad_path(pcb_path, "board")
     out_dir = output_dir or str(Path(pcb_path).parent)
@@ -5046,6 +5103,10 @@ def run_drc(
         cmd.append("--schematic-parity")
     if all_track_errors:
         cmd.append("--all-track-errors")
+    if include_exclusions:
+        cmd.append("--severity-exclusions")
+    for k, v in (define_vars or {}).items():
+        cmd += ["--define-var", f"{k}={v}"]
     cmd += refill + [pcb_path]
     _run_cli(cmd, check=False)
     try:
@@ -5169,6 +5230,12 @@ def export_gerbers(
     output_dir: str = OUTPUT_DIR,
     include_drill: bool = True,
     layers: list[str] | None = None,
+    variant: str = "",
+    subtract_soldermask: bool = False,
+    use_drill_file_origin: bool = False,
+    generate_tenting: bool = False,
+    generate_drill_report: bool = False,
+    separate_th: bool = False,
 ) -> GerberExportResult:
     """Export Gerber files for manufacturing.
 
@@ -5230,6 +5297,12 @@ def export_gerbers(
     cmd = ["pcb", "export", "gerbers"]
     if layers:
         cmd += ["--layers", ",".join(layers)]
+    if variant:
+        cmd += ["--variant", variant]
+    if subtract_soldermask:
+        cmd.append("--subtract-soldermask")
+    if use_drill_file_origin:
+        cmd.append("--use-drill-file-origin")
     cmd += refill + ["--output", out, pcb_path]
     _run_cli(cmd)
     files = sorted(Path(out).glob("*"))
@@ -5237,7 +5310,15 @@ def export_gerbers(
     if include_drill:
         # No refill flag here: pcb export drill does not take one, and drilling
         # does not read zone copper anyway.
-        _run_cli(["pcb", "export", "drill", "--output", out, pcb_path])
+        drill_cmd = ["pcb", "export", "drill", "--output", out]
+        if generate_tenting:
+            drill_cmd.append("--generate-tenting")
+        if generate_drill_report:
+            drill_cmd.append("--generate-report")
+        if separate_th:
+            drill_cmd.append("--excellon-separate-th")
+        drill_cmd.append(pcb_path)
+        _run_cli(drill_cmd)
         drill_files = sorted(Path(out).glob("*.drl")) + sorted(Path(out).glob("*.DRL"))
         drill_file_names = [f.name for f in drill_files]
     return GerberExportResult(
@@ -5325,7 +5406,7 @@ def _run_cli_with_3d_overlay(
 
 @mcp.tool(annotations=_EXPORT)
 def export_3d(
-    format: Literal["step", "stl", "glb", "render"] = "step",
+    format: Literal["step", "stpz", "stl", "glb", "3dpdf", "brep", "xao", "render"] = "step",
     pcb_path: str = PCB_PATH,
     output_dir: str = OUTPUT_DIR,
     width: int = 1600,
@@ -5339,6 +5420,19 @@ def export_3d(
     use_board_stackup_colors: bool = False,
     no_dnp: bool = False,
     extra_3dmodel_dirs: list[str] | None = None,
+    include_tracks: bool = False,
+    include_pads: bool = False,
+    include_zones: bool = False,
+    include_inner_copper: bool = False,
+    include_silkscreen: bool = False,
+    include_soldermask: bool = False,
+    fuse_shapes: bool = False,
+    cut_vias_in_body: bool = False,
+    fill_all_vias: bool = False,
+    no_components: bool = False,
+    board_only: bool = False,
+    component_filter: str = "",
+    net_filter: str = "",
 ) -> Model3dExportResult:
     """Export PCB 3D model or render 3D view to image.
 
@@ -5348,7 +5442,7 @@ def export_3d(
     KiCad 10 3D models via a temporary symlink directory.
 
     Args:
-        format: Output format - "step", "stl", "glb", or "render" (PNG image)
+        format: Output format - "step", "stpz", "stl", "glb", "3dpdf", "brep", "xao", or "render"
         pcb_path: Path to .kicad_pcb file. Optional; omit to use the configured default.
         output_dir: Output directory. Optional; omit to use the configured default.
         width: Image width in pixels (render only)
@@ -5360,14 +5454,28 @@ def export_3d(
         rotate: Rotation vector e.g. '-45,0,45' for isometric view (render only)
         floor: Enable floor/shadows/post-processing (render only)
         use_board_stackup_colors: Use stackup colors (render only)
-        no_dnp: Exclude DNP 3D models (STEP only)
+        no_dnp: Exclude DNP 3D models
         extra_3dmodel_dirs: Optional extra directories containing *.3dshapes folders
+        include_tracks: Export tracks and vias in 3D CAD/mesh output
+        include_pads: Export pads in 3D CAD/mesh output
+        include_zones: Export filled copper zones in 3D CAD/mesh output
+        include_inner_copper: Export inner copper layers in 3D CAD/mesh output
+        include_silkscreen: Export silkscreen flat faces in 3D CAD/mesh output
+        include_soldermask: Export soldermask flat faces in 3D CAD/mesh output
+        fuse_shapes: Fuse overlapping 3D geometry together
+        cut_vias_in_body: Cut via holes in board body
+        fill_all_vias: Do not cut via holes in conductor layers
+        no_components: Exclude 3D component models
+        board_only: Export bare board body only
+        component_filter: Comma-separated refdes filter (wildcards supported)
+        net_filter: Net filter for conductor export
     """
     _require_kicad_path(pcb_path, "board")
     # See export_pcb: the enum is for the model, this is for direct callers.
     fmt = format.lower()
-    if fmt not in ("step", "stl", "glb", "render"):
-        raise ToolError(f"Unknown format: {format}. Use: step, stl, glb, render")
+    cad_formats = ("step", "stpz", "stl", "glb", "3dpdf", "brep", "xao")
+    if fmt not in (*cad_formats, "render"):
+        raise ToolError(f"Unknown format: {format}. Use: {', '.join((*cad_formats, 'render'))}")
 
     if fmt == "render":
         out_dir = output_dir or str(Path(pcb_path).parent)
@@ -5409,15 +5517,42 @@ def export_3d(
             side=side,
         )
 
-    # STEP / STL / GLB path
+    # 3D CAD / mesh path (KiCad 10 full-copper / solver flags)
     out_dir = output_dir or str(Path(pcb_path).parent)
-    out_path = str(Path(out_dir) / (Path(pcb_path).stem + f".{fmt}"))
+    ext = "pdf" if fmt == "3dpdf" else fmt
+    out_path = str(Path(out_dir) / (Path(pcb_path).stem + f".{ext}"))
     cmd = ["pcb", "export", fmt, "--output", out_path]
-    if fmt == "step":
+    if fmt != "stl":
         if variant:
             cmd += ["--variant", variant]
         if no_dnp:
             cmd.append("--no-dnp")
+        if include_tracks:
+            cmd.append("--include-tracks")
+        if include_pads:
+            cmd.append("--include-pads")
+        if include_zones:
+            cmd.append("--include-zones")
+        if include_inner_copper:
+            cmd.append("--include-inner-copper")
+        if include_silkscreen:
+            cmd.append("--include-silkscreen")
+        if include_soldermask:
+            cmd.append("--include-soldermask")
+        if fuse_shapes:
+            cmd.append("--fuse-shapes")
+        if cut_vias_in_body:
+            cmd.append("--cut-vias-in-body")
+        if fill_all_vias:
+            cmd.append("--fill-all-vias")
+        if no_components:
+            cmd.append("--no-components")
+        if board_only:
+            cmd.append("--board-only")
+        if component_filter:
+            cmd += ["--component-filter", component_filter]
+        if net_filter:
+            cmd += ["--net-filter", net_filter]
     cmd.append(pcb_path)
     _run_cli_with_3d_overlay(cmd, pcb_path, extra_3dmodel_dirs)
     meta = _file_meta(out_path)
@@ -6465,6 +6600,27 @@ def list_pcb_vias(pcb_path: str = PCB_PATH) -> list[dict]:
                 "capping": cap_n.atoms[1].text if cap_n is not None and len(cap_n.atoms) >= 2 else "",
                 "filling": fill_n.atoms[1].text if fill_n is not None and len(fill_n.atoms) >= 2 else "",
                 "is_type_vii": is_type_vii,
+                "locked": _node_is_locked(via),
+                "remove_unused_layers": (
+                    via.find("remove_unused_layers").atoms[1].text == "yes"
+                    if via.find("remove_unused_layers") is not None and len(via.find("remove_unused_layers").atoms) >= 2
+                    else False
+                ),
+                "keep_end_layers": (
+                    via.find("keep_end_layers").atoms[1].text == "yes"
+                    if via.find("keep_end_layers") is not None and len(via.find("keep_end_layers").atoms) >= 2
+                    else False
+                ),
+                "free": (
+                    via.find("free").atoms[1].text == "yes"
+                    if via.find("free") is not None and len(via.find("free").atoms) >= 2
+                    else False
+                ),
+                "zone_layer_connections": (
+                    [a.text for a in via.find("zone_layer_connections").atoms[1:]]
+                    if via.find("zone_layer_connections") is not None
+                    else []
+                ),
             }
         )
     return out
@@ -7150,6 +7306,1594 @@ def export_ipcd356(pcb_path: str = PCB_PATH, output_dir: str = OUTPUT_DIR) -> Ex
         raise ToolError(res.stderr.strip())
     meta = _file_meta(out_p)
     return ExportResult(path=meta["path"], size_bytes=meta["size_bytes"], format="ipcd356")
+
+
+def _set_node_locked(node, locked: bool) -> bool:
+    """Set or remove KiCad 10 (locked yes) on a segment, arc, via, or zone node."""
+    existing = list(node.find_all("locked"))
+    changed = False
+    if not locked:
+        for old in existing:
+            node.remove_child(old)
+            changed = True
+        return changed
+    if existing and len(existing[0].atoms) > 1 and existing[0].atoms[1].text == "yes":
+        return False
+    for old in existing:
+        node.remove_child(old)
+    lnode = _cst.parse(b"(locked yes)").lists[0]
+    if node.head == "zone":
+        first = node.lists[0] if node.lists else None
+        sep = _anchor_ws(first.sep) if first is not None else b"\n\t\t"
+        node.insert_after(node.atoms[0], lnode, sep=sep)
+    elif node.head in ("segment", "arc"):
+        anchor = node.find("layer") or node.find("net") or node.find("uuid")
+        if anchor is not None:
+            node.insert_before(anchor, lnode, sep=b"\n\t\t")
+        else:
+            node.append_child(lnode, b"\n\t\t")
+    else:
+        anchor = node.find("net") or node.find("uuid")
+        if anchor is not None:
+            node.insert_before(anchor, lnode, sep=b"\n\t\t")
+        else:
+            node.append_child(lnode, b"\n\t\t")
+    return True
+
+
+def _node_is_locked(node) -> bool:
+    lk = node.find("locked")
+    return lk is not None and len(lk.atoms) > 1 and lk.atoms[1].text == "yes"
+
+
+def _seg_length_mm(seg) -> float:
+    st, en = seg.find("start"), seg.find("end")
+    if st is None or en is None:
+        return 0.0
+    x1, y1 = float(st.atoms[1].text), float(st.atoms[2].text)
+    x2, y2 = float(en.atoms[1].text), float(en.atoms[2].text)
+    return math.hypot(x2 - x1, y2 - y1)
+
+
+def _arc_length_mm(arc) -> float:
+    st, md, en = arc.find("start"), arc.find("mid"), arc.find("end")
+    if st is None or md is None or en is None:
+        return 0.0
+    pts = _linearize_arc(
+        float(st.atoms[1].text),
+        float(st.atoms[2].text),
+        float(md.atoms[1].text),
+        float(md.atoms[2].text),
+        float(en.atoms[1].text),
+        float(en.atoms[2].text),
+    )
+    return sum(math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]) for i in range(len(pts) - 1))
+
+
+def _line_intersect(
+    p1: tuple[float, float],
+    d1: tuple[float, float],
+    p2: tuple[float, float],
+    d2: tuple[float, float],
+) -> tuple[float, float] | None:
+    det = d1[0] * d2[1] - d1[1] * d2[0]
+    if abs(det) < 1e-9:
+        return None
+    dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+    t = (dx * d2[1] - dy * d2[0]) / det
+    return (p1[0] + t * d1[0], p1[1] + t * d1[1])
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def lock_pcb_items(
+    nets: list[str] | None = None,
+    net_pattern: str = "",
+    layer: str = "",
+    include_tracks: bool = True,
+    include_vias: bool = True,
+    include_zones: bool = False,
+    locked: bool = True,
+    pcb_path: str = PCB_PATH,
+) -> dict:
+    """Set or clear KiCad 10 (locked yes) on tracks, vias, and/or zones matching net filters."""
+    if not nets and not net_pattern:
+        raise ToolError("Provide nets or net_pattern (use '.*' to target all items).")
+    pat = re.compile(net_pattern) if net_pattern else None
+    net_set = set(nets or [])
+    tree, root, key = _open_pcb_cst(pcb_path)
+    if layer:
+        _resolve_layer_cst(root, layer, copper_only=True)
+    version, bound = _board_version(root), _bound_names(root)
+    counts = {"segments": 0, "arcs": 0, "vias": 0, "zones": 0}
+    changed = 0
+    for item in root.lists:
+        head = item.head
+        if head in ("segment", "arc") and not include_tracks:
+            continue
+        if head == "via" and not include_vias:
+            continue
+        if head == "zone" and not include_zones:
+            continue
+        if head not in ("segment", "arc", "via", "zone"):
+            continue
+        if head == "zone" and item.find("keepout") is not None:
+            continue
+        if layer:
+            if head == "via":
+                ln = item.find("layers")
+                lyrs = [a.text for a in ln.atoms[1:]] if ln is not None else []
+                if layer not in lyrs:
+                    continue
+            else:
+                ln = item.find("layer")
+                if ln is None or ln.atoms[1].text != layer:
+                    continue
+        nm = _read_net_name(item, version, bound)
+        nm_short = nm.rsplit("/", 1)[-1]
+        matched = (nm in net_set or nm_short in net_set) if net_set else False
+        if not matched and pat is not None:
+            matched = bool(pat.search(nm) or pat.search(nm_short))
+        if not matched:
+            continue
+        if _set_node_locked(item, locked):
+            changed += 1
+        if head == "segment":
+            counts["segments"] += 1
+        elif head == "arc":
+            counts["arcs"] += 1
+        elif head == "via":
+            counts["vias"] += 1
+        elif head == "zone":
+            counts["zones"] += 1
+    if changed:
+        _BOARD_CACHE.pop(key, None)
+        _atomic_write(key, _cst.serialize(tree))
+    return {"locked": locked, "matched": counts, "changed": changed}
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def get_net_lengths(
+    nets: list[str] | None = None,
+    net_pattern: str = "",
+    diff_pairs: list[dict] | None = None,
+    board_thickness_mm: float = 1.60,
+    pcb_path: str = PCB_PATH,
+) -> dict:
+    """Compute routed copper lengths (2D + via barrel Z) and differential intra-pair skew."""
+    _, root, _ = _open_pcb_cst(pcb_path)
+    version, bound = _board_version(root), _bound_names(root)
+    net_set = set(nets or [])
+    pat = re.compile(net_pattern) if net_pattern else None
+    per_net: dict[str, dict] = {}
+    for item in root.lists:
+        if item.head not in ("segment", "arc", "via"):
+            continue
+        nm = _read_net_name(item, version, bound)
+        if not nm:
+            continue
+        nm_short = nm.rsplit("/", 1)[-1]
+        if net_set or pat:
+            ok = (nm in net_set or nm_short in net_set) if net_set else False
+            if not ok and pat is not None:
+                ok = bool(pat.search(nm) or pat.search(nm_short))
+            if not ok:
+                continue
+        entry = per_net.setdefault(nm, {
+            "length_2d_mm": 0.0,
+            "via_count": 0,
+            "via_z_mm": 0.0,
+            "total_length_mm": 0.0,
+            "segments": 0,
+            "layers": {},
+        })
+        if item.head == "segment":
+            ln_mm = _seg_length_mm(item)
+            lyr = item.find("layer").atoms[1].text
+            entry["length_2d_mm"] += ln_mm
+            entry["segments"] += 1
+            entry["layers"][lyr] = entry["layers"].get(lyr, 0.0) + ln_mm
+        elif item.head == "arc":
+            ln_mm = _arc_length_mm(item)
+            lyr = item.find("layer").atoms[1].text
+            entry["length_2d_mm"] += ln_mm
+            entry["segments"] += 1
+            entry["layers"][lyr] = entry["layers"].get(lyr, 0.0) + ln_mm
+        elif item.head == "via":
+            entry["via_count"] += 1
+            entry["via_z_mm"] += board_thickness_mm
+
+    for entry in per_net.values():
+        entry["total_length_mm"] = round(entry["length_2d_mm"] + entry["via_z_mm"], 4)
+        entry["length_2d_mm"] = round(entry["length_2d_mm"], 4)
+        entry["via_z_mm"] = round(entry["via_z_mm"], 4)
+        entry["layers"] = {k: round(v, 4) for k, v in sorted(entry["layers"].items())}
+
+    def _ps_per_mm(name: str) -> float:
+        lyrs = per_net.get(name, {}).get("layers", {})
+        inner = sum(v for k, v in lyrs.items() if k.startswith("In"))
+        outer = sum(v for k, v in lyrs.items() if k in ("F.Cu", "B.Cu"))
+        tot = inner + outer
+        if tot <= 0.0:
+            return 6.5
+        return (6.9 * inner + 6.0 * outer) / tot
+
+    pair_list: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for dp in (diff_pairs or []):
+        np_name, nn_name = str(dp.get("net_p", "")), str(dp.get("net_n", ""))
+        if np_name and nn_name:
+            pair_list.append((np_name, nn_name))
+            seen_pairs.add((np_name, nn_name))
+
+    all_names = sorted(per_net.keys())
+    name_set = set(all_names)
+    suffix_pairs = (("_P", "_N"), ("_DP", "_DM"), ("D+", "D-"), ("+", "-"))
+    for nm in all_names:
+        for sp, sn in suffix_pairs:
+            if nm.endswith(sp):
+                mate = nm[: -len(sp)] + sn
+                if mate in name_set and (nm, mate) not in seen_pairs:
+                    pair_list.append((nm, mate))
+                    seen_pairs.add((nm, mate))
+                    break
+
+    pairs_out: list[dict] = []
+    for np_name, nn_name in pair_list:
+        lp = float(per_net.get(np_name, {}).get("total_length_mm", 0.0))
+        ln = float(per_net.get(nn_name, {}).get("total_length_mm", 0.0))
+        skew_mm = round(lp - ln, 4)
+        prop_ps = 0.5 * (_ps_per_mm(np_name) + _ps_per_mm(nn_name))
+        pairs_out.append({
+            "net_p": np_name,
+            "net_n": nn_name,
+            "length_p_mm": round(lp, 4),
+            "length_n_mm": round(ln, 4),
+            "skew_mm": skew_mm,
+            "abs_skew_mm": round(abs(skew_mm), 4),
+            "skew_ps": round(skew_mm * prop_ps, 2),
+        })
+
+    return {"per_net": per_net, "diff_pairs": pairs_out}
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def add_diff_pair_trace(
+    net_p: str,
+    net_n: str,
+    waypoints: list[PointSpec],
+    width: float = 0.125,
+    gap: float = 0.150,
+    layer: str = "F.Cu",
+    locked: bool = False,
+    pcb_path: str = PCB_PATH,
+) -> dict:
+    """Route a parallel constant-gap differential pair along waypoints."""
+    if len(waypoints) < 2:
+        raise ToolError("At least 2 waypoints are required.")
+    if width <= 0 or gap <= 0:
+        raise ToolError("width and gap must be > 0.")
+    tree, root, key = _open_pcb_cst(pcb_path)
+    _resolve_layer_cst(root, layer, copper_only=True)
+    num_p = _resolve_net_cst(root, net_p)
+    num_n = _resolve_net_cst(root, net_n)
+    half_pitch = 0.5 * (width + gap)
+
+    pts = [(float(w["x"]), float(w["y"])) for w in waypoints]
+    seg_dirs: list[tuple[float, float]] = []
+    seg_norms: list[tuple[float, float]] = []
+    for i in range(len(pts) - 1):
+        dx = pts[i + 1][0] - pts[i][0]
+        dy = pts[i + 1][1] - pts[i][1]
+        L = math.hypot(dx, dy)
+        if L < 1e-6:
+            raise ToolError(f"Degenerate zero-length segment at waypoint index {i}.")
+        ux, uy = dx / L, dy / L
+        seg_dirs.append((ux, uy))
+        seg_norms.append((-uy, ux))
+
+    def _offset_poly(sign: float) -> list[tuple[float, float]]:
+        out: list[tuple[float, float]] = []
+        d = sign * half_pitch
+        out.append((pts[0][0] + d * seg_norms[0][0], pts[0][1] + d * seg_norms[0][1]))
+        for i in range(len(seg_dirs) - 1):
+            p1 = (pts[i][0] + d * seg_norms[i][0], pts[i][1] + d * seg_norms[i][1])
+            p2 = (pts[i + 1][0] + d * seg_norms[i + 1][0], pts[i + 1][1] + d * seg_norms[i + 1][1])
+            inter = _line_intersect(p1, seg_dirs[i], p2, seg_dirs[i + 1])
+            if inter is not None:
+                # Guard against extreme sharp-angle miter spikes
+                if math.hypot(inter[0] - pts[i + 1][0], inter[1] - pts[i + 1][1]) <= 4.0 * abs(d):
+                    out.append(inter)
+                    continue
+            out.append((pts[i + 1][0] + d * seg_norms[i][0], pts[i + 1][1] + d * seg_norms[i][1]))
+            out.append(p2)
+        out.append((pts[-1][0] + d * seg_norms[-1][0], pts[-1][1] + d * seg_norms[-1][1]))
+        return out
+
+    poly_p = _offset_poly(+1.0)
+    poly_n = _offset_poly(-1.0)
+
+    _BOARD_CACHE.pop(key, None)
+
+    def _emit_poly(poly: list[tuple[float, float]], net_num: int) -> tuple[int, float]:
+        cnt = 0
+        tot = 0.0
+        for i in range(len(poly) - 1):
+            x1, y1 = _snap(poly[i][0], PCB_IU_PER_MM), _snap(poly[i][1], PCB_IU_PER_MM)
+            x2, y2 = _snap(poly[i + 1][0], PCB_IU_PER_MM), _snap(poly[i + 1][1], PCB_IU_PER_MM)
+            seg_len = math.hypot(x2 - x1, y2 - y1)
+            if seg_len < 1e-4:
+                continue
+            node = _SEGMENT_TPL.copy()
+            st, en = node.find("start"), node.find("end")
+            st.atoms[1].set_text(_num(x1, PCB_IU_PER_MM))
+            st.atoms[2].set_text(_num(y1, PCB_IU_PER_MM))
+            en.atoms[1].set_text(_num(x2, PCB_IU_PER_MM))
+            en.atoms[2].set_text(_num(y2, PCB_IU_PER_MM))
+            node.find("width").atoms[1].set_text(_num(_snap(width, PCB_IU_PER_MM), PCB_IU_PER_MM))
+            node.find("layer").atoms[1].set_text(layer)
+            if locked:
+                _set_node_locked(node, True)
+            _set_item_net(node, root, net_num)
+            node.find("uuid").atoms[1].set_text(_gen_uuid())
+            _splice_pcb_node(root, node)
+            cnt += 1
+            tot += seg_len
+        return cnt, tot
+
+    cnt_p, len_p = _emit_poly(poly_p, num_p)
+    cnt_n, len_n = _emit_poly(poly_n, num_n)
+    _atomic_write(key, _cst.serialize(tree))
+    return {
+        "net_p": net_p,
+        "net_n": net_n,
+        "layer": layer,
+        "segments_p": cnt_p,
+        "segments_n": cnt_n,
+        "p_length_mm": round(len_p, 4),
+        "n_length_mm": round(len_n, 4),
+        "skew_mm": round(len_p - len_n, 4),
+    }
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def tune_net_length(
+    net_name: str,
+    target_length_mm: float = 0.0,
+    target_delay_ps: float | None = None,
+    amplitude_mm: float = 1.0,
+    pitch_mm: float = 0.6,
+    layer: str = "",
+    tolerance_mm: float = 0.05,
+    pcb_path: str = PCB_PATH,
+) -> dict:
+    """Splice orthogonal serpentine meander segments into the longest straight track of a net.
+
+    Supports both physical length tuning (``target_length_mm > 0``) and KiCad 10
+    time-domain delay tuning (``target_delay_ps`` using 6.0 ps/mm outer microstrip,
+    6.9 ps/mm inner stripline, and 12.0 ps per via).
+    """
+    tree, root, key = _open_pcb_cst(pcb_path)
+    version, bound = _board_version(root), _bound_names(root)
+    if layer:
+        _resolve_layer_cst(root, layer, copper_only=True)
+    net_num = _resolve_net_cst(root, net_name)
+
+    segs = []
+    cur_len = 0.0
+    cur_delay_ps = 0.0
+    via_cnt = 0
+    for item in root.lists:
+        if item.head == "via":
+            if _read_net_name(item, version, bound) == net_name:
+                via_cnt += 1
+                cur_delay_ps += 12.0
+            continue
+        if item.head not in ("segment", "arc"):
+            continue
+        nm = _read_net_name(item, version, bound)
+        if nm != net_name:
+            continue
+        ln_mm = _seg_length_mm(item) if item.head == "segment" else _arc_length_mm(item)
+        s_lyr = item.find("layer").atoms[1].text
+        ps_per_mm = 6.9 if s_lyr.startswith("In") else 6.0
+        cur_len += ln_mm
+        cur_delay_ps += ln_mm * ps_per_mm
+        if item.head != "segment":
+            continue
+        if layer and s_lyr != layer:
+            continue
+        segs.append((ln_mm, item))
+
+    if target_delay_ps is not None and target_length_mm <= 0.0:
+        if not segs:
+            raise ToolError(f"No matching segments found on net {net_name!r} to meander.")
+        segs_sorted = sorted(segs, key=lambda pair: pair[0], reverse=True)
+        chosen_lyr = segs_sorted[0][1].find("layer").atoms[1].text
+        ps_per_mm_chosen = 6.9 if chosen_lyr.startswith("In") else 6.0
+        need_ps = target_delay_ps - cur_delay_ps
+        target_length_mm = cur_len + (need_ps / ps_per_mm_chosen)
+
+    if cur_len >= target_length_mm - tolerance_mm:
+        return {
+            "status": "already_meets_target",
+            "net": net_name,
+            "length_before_mm": round(cur_len, 4),
+            "length_after_mm": round(cur_len, 4),
+            "delay_before_ps": round(cur_delay_ps, 2),
+            "delay_after_ps": round(cur_delay_ps, 2),
+            "meander_lobes": 0,
+        }
+    if not segs:
+        raise ToolError(f"No matching segments found on net {net_name!r} to meander.")
+
+    segs.sort(key=lambda pair: pair[0], reverse=True)
+    seg_len, target_seg = segs[0]
+    width = float(target_seg.find("width").atoms[1].text)
+    if pitch_mm < 3.0 * width - 1e-6:
+        raise ToolError(
+            f"pitch_mm={pitch_mm} must be >= 3.0 * width ({3.0 * width:.3f}mm) to limit self-coupling."
+        )
+    need_extra = target_length_mm - cur_len
+    n_lobes = max(1, int(math.ceil(need_extra / (2.0 * max(amplitude_mm, 1e-4)))))
+    run_needed = n_lobes * pitch_mm
+    if run_needed + 2.0 * width >= seg_len:
+        raise ToolError(
+            f"Longest segment ({seg_len:.3f}mm) is too short for {n_lobes} meander lobe(s) at pitch {pitch_mm}mm."
+        )
+    # Each lobe adds exactly 2 * h_lobe to path length
+    h_lobe = need_extra / (2.0 * n_lobes)
+    if h_lobe > amplitude_mm * 1.01:
+        raise ToolError(f"Required lobe height {h_lobe:.3f}mm exceeds amplitude_mm={amplitude_mm}.")
+
+    st, en = target_seg.find("start"), target_seg.find("end")
+    x1, y1 = float(st.atoms[1].text), float(st.atoms[2].text)
+    x2, y2 = float(en.atoms[1].text), float(en.atoms[2].text)
+    ux, uy = (x2 - x1) / seg_len, (y2 - y1) / seg_len
+    nx, ny = -uy, ux
+    lead = 0.5 * (seg_len - run_needed)
+    seg_layer = target_seg.find("layer").atoms[1].text
+    was_locked = _node_is_locked(target_seg)
+
+    pts: list[tuple[float, float]] = [(x1, y1)]
+    s_cur = lead
+    pts.append((x1 + ux * s_cur, y1 + uy * s_cur))
+    for k in range(n_lobes):
+        sign = 1.0 if (k % 2 == 0) else -1.0
+        s_mid = s_cur + 0.5 * pitch_mm
+        pts.append((x1 + ux * s_cur + nx * sign * h_lobe, y1 + uy * s_cur + ny * sign * h_lobe))
+        pts.append((x1 + ux * s_mid + nx * sign * h_lobe, y1 + uy * s_mid + ny * sign * h_lobe))
+        pts.append((x1 + ux * s_mid, y1 + uy * s_mid))
+        if k < n_lobes - 1:
+            pts.append((x1 + ux * (s_cur + pitch_mm), y1 + uy * (s_cur + pitch_mm)))
+        s_cur += pitch_mm
+    pts.append((x2, y2))
+
+    _BOARD_CACHE.pop(key, None)
+    idx = root.children.index(target_seg)
+    root.children.remove(target_seg)
+    added_len = 0.0
+    inserted = 0
+    for i in range(len(pts) - 1):
+        ax, ay = _snap(pts[i][0], PCB_IU_PER_MM), _snap(pts[i][1], PCB_IU_PER_MM)
+        bx, by = _snap(pts[i + 1][0], PCB_IU_PER_MM), _snap(pts[i + 1][1], PCB_IU_PER_MM)
+        dl = math.hypot(bx - ax, by - ay)
+        if dl < 1e-4:
+            continue
+        node = _SEGMENT_TPL.copy()
+        s_n, e_n = node.find("start"), node.find("end")
+        s_n.atoms[1].set_text(_num(ax, PCB_IU_PER_MM))
+        s_n.atoms[2].set_text(_num(ay, PCB_IU_PER_MM))
+        e_n.atoms[1].set_text(_num(bx, PCB_IU_PER_MM))
+        e_n.atoms[2].set_text(_num(by, PCB_IU_PER_MM))
+        node.find("width").atoms[1].set_text(_num(width, PCB_IU_PER_MM))
+        node.find("layer").atoms[1].set_text(seg_layer)
+        if was_locked:
+            _set_node_locked(node, True)
+        _set_item_net(node, root, net_num)
+        node.find("uuid").atoms[1].set_text(_gen_uuid())
+        node.sep = b"\n\t"
+        root.children.insert(idx + inserted, node)
+        added_len += dl
+        inserted += 1
+
+    new_total = cur_len - seg_len + added_len
+    ps_rate = 6.9 if seg_layer.startswith("In") else 6.0
+    new_delay_ps = cur_delay_ps + (added_len - seg_len) * ps_rate
+    _atomic_write(key, _cst.serialize(tree))
+    return {
+        "status": "tuned",
+        "net": net_name,
+        "layer": seg_layer,
+        "length_before_mm": round(cur_len, 4),
+        "length_after_mm": round(new_total, 4),
+        "delay_before_ps": round(cur_delay_ps, 2),
+        "delay_after_ps": round(new_delay_ps, 2),
+        "added_mm": round(new_total - cur_len, 4),
+        "meander_lobes": n_lobes,
+        "lobe_height_mm": round(h_lobe, 4),
+        "segments_inserted": inserted,
+    }
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def add_pcb_polygon(
+    corners: list[PointSpec],
+    layer: str = "F.Mask",
+    stroke_width: float = 0.0,
+    filled: bool = True,
+    pcb_path: str = PCB_PATH,
+) -> dict:
+    """Add a KiCad 10 graphic polygon (e.g. F.Mask/B.Mask keepout opening window)."""
+    if len(corners) < 3:
+        raise ToolError("At least 3 corners are required for a polygon.")
+    tree, root, key = _open_pcb_cst(pcb_path)
+    _resolve_layer_cst(root, layer)
+    _BOARD_CACHE.pop(key, None)
+    pts_str = " ".join(
+        f"(xy {_num(_snap(float(c['x']), PCB_IU_PER_MM), PCB_IU_PER_MM)} {_num(_snap(float(c['y']), PCB_IU_PER_MM), PCB_IU_PER_MM)})"
+        for c in corners
+    )
+    sw = _num(_snap(stroke_width, PCB_IU_PER_MM), PCB_IU_PER_MM)
+    fill_tok = "yes" if filled else "no"
+    node = _cst.parse(
+        (
+            f"(gr_poly\n\t\t(pts\n\t\t\t{pts_str}\n\t\t)"
+            f"\n\t\t(stroke\n\t\t\t(width {sw})\n\t\t\t(type solid)\n\t\t)"
+            f'\n\t\t(fill {fill_tok})\n\t\t(layer "{layer}")\n\t\t(uuid "{_gen_uuid()}")\n\t)'
+        ).encode("utf-8")
+    ).lists[0]
+    _splice_after(root, node, _GRAPHIC_HEADS, _TRACE_AND_TAIL_HEADS)
+    _atomic_write(key, _cst.serialize(tree))
+    return {"layer": layer, "corners": len(corners), "filled": filled, "stroke_width_mm": stroke_width}
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def configure_via_tenting(
+    nets: list[str] | None = None,
+    bbox: list[float] | None = None,
+    tent_front: bool | None = None,
+    tent_back: bool | None = None,
+    plug_front: bool | None = None,
+    plug_back: bool | None = None,
+    remove_unused_layers: bool | None = None,
+    keep_end_layers: bool | None = None,
+    free: bool | None = None,
+    zone_layer_connections: list[str] | None = None,
+    pcb_path: str = PCB_PATH,
+) -> dict:
+    """Configure KiCad 10 via tenting, plugging, remove_unused_layers, keep_end_layers, free, and zone_layer_connections."""
+    if not nets and not bbox:
+        raise ToolError("Provide nets and/or bbox=[x_min, y_min, x_max, y_max].")
+    if bbox is not None and len(bbox) != 4:
+        raise ToolError("bbox must be [x_min, y_min, x_max, y_max].")
+    net_set = set(nets or [])
+    tree, root, key = _open_pcb_cst(pcb_path)
+    if zone_layer_connections is not None:
+        for lyr in zone_layer_connections:
+            _resolve_layer_cst(root, lyr, copper_only=True)
+    version, bound = _board_version(root), _bound_names(root)
+    updated = 0
+
+    def _set_fb(via_node, head: str, front_val: bool | None, back_val: bool | None) -> None:
+        if front_val is None and back_val is None:
+            return
+        cur = via_node.find(head)
+        prev_f = "no"
+        prev_b = "no"
+        if cur is not None:
+            fn, bn = cur.find("front"), cur.find("back")
+            if fn is not None and len(fn.atoms) > 1:
+                prev_f = fn.atoms[1].text
+            if bn is not None and len(bn.atoms) > 1:
+                prev_b = bn.atoms[1].text
+            via_node.remove_child(cur)
+        fv = ("yes" if front_val else "no") if front_val is not None else prev_f
+        bv = ("yes" if back_val else "no") if back_val is not None else prev_b
+        blk = _cst.parse(f"({head}\n\t\t\t(front {fv})\n\t\t\t(back {bv})\n\t\t)".encode()).lists[0]
+        anchor = via_node.find("net") or via_node.find("uuid")
+        if anchor is not None:
+            via_node.insert_before(anchor, blk, sep=b"\n\t\t")
+        else:
+            via_node.append_child(blk, b"\n\t\t")
+
+    def _set_bool_flag(via_node, head: str, val: bool | None) -> None:
+        if val is None:
+            return
+        for old in list(via_node.find_all(head)):
+            via_node.remove_child(old)
+        nd = _cst.parse(f"({head} {'yes' if val else 'no'})".encode()).lists[0]
+        anchor = via_node.find("net") or via_node.find("uuid")
+        if anchor is not None:
+            via_node.insert_before(anchor, nd, sep=b"\n\t\t")
+        else:
+            via_node.append_child(nd, b"\n\t\t")
+
+    for via in root.find_all("via"):
+        nm = _read_net_name(via, version, bound)
+        nm_short = nm.rsplit("/", 1)[-1]
+        if net_set and nm not in net_set and nm_short not in net_set:
+            continue
+        if bbox is not None:
+            at = via.find("at")
+            if at is None:
+                continue
+            vx, vy = _xy(at)
+            if not (bbox[0] <= vx <= bbox[2] and bbox[1] <= vy <= bbox[3]):
+                continue
+        _set_fb(via, "tenting", tent_front, tent_back)
+        _set_fb(via, "plugging", plug_front, plug_back)
+        _set_bool_flag(via, "remove_unused_layers", remove_unused_layers)
+        _set_bool_flag(via, "keep_end_layers", keep_end_layers)
+        _set_bool_flag(via, "free", free)
+        if zone_layer_connections is not None:
+            for old in list(via.find_all("zone_layer_connections")):
+                via.remove_child(old)
+            if zone_layer_connections:
+                l_expr = " ".join(f'"{l}"' for l in zone_layer_connections)
+                zlc = _cst.parse(f"(zone_layer_connections {l_expr})".encode("utf-8")).lists[0]
+                anchor = via.find("net") or via.find("uuid")
+                if anchor is not None:
+                    via.insert_before(anchor, zlc, sep=b"\n\t\t")
+                else:
+                    via.append_child(zlc, b"\n\t\t")
+        updated += 1
+
+    if updated:
+        _BOARD_CACHE.pop(key, None)
+        _atomic_write(key, _cst.serialize(tree))
+    return {"updated_vias": updated}
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def add_pcb_rule_area(
+    name: str,
+    corners: list[PointSpec],
+    layers: list[str] | None = None,
+    allow_tracks: bool = True,
+    allow_vias: bool = True,
+    allow_pads: bool = True,
+    allow_copperpour: bool = True,
+    allow_footprints: bool = True,
+    locked: bool = True,
+    placement_sheetname: str = "",
+    pcb_path: str = PCB_PATH,
+) -> dict:
+    """Create or replace a named KiCad 10 rule area usable by .kicad_dru A.insideArea('name')."""
+    if not name:
+        raise ToolError("Rule area name must be non-empty.")
+    if len(corners) < 3:
+        raise ToolError("At least 3 corners are required for a rule area.")
+    tree, root, key = _open_pcb_cst(pcb_path)
+    zone_layers = layers or ["F.Cu"]
+    for lyr in zone_layers:
+        _resolve_layer_cst(root, lyr, copper_only=True)
+    _BOARD_CACHE.pop(key, None)
+    # Remove any existing rule area with the same name for idempotency
+    for z in list(root.find_all("zone")):
+        zn = z.find("name")
+        if z.find("keepout") is not None and zn is not None and len(zn.atoms) > 1 and zn.atoms[1].text == name:
+            root.children.remove(z)
+
+    lyr_expr = (
+        f'(layer "{zone_layers[0]}")'
+        if len(zone_layers) == 1
+        else "(layers " + " ".join(f'"{l}"' for l in zone_layers) + ")"
+    )
+    pts_str = " ".join(
+        f"(xy {_num(_snap(float(c['x']), PCB_IU_PER_MM), PCB_IU_PER_MM)} {_num(_snap(float(c['y']), PCB_IU_PER_MM), PCB_IU_PER_MM)})"
+        for c in corners
+    )
+    lk_str = "\n\t\t(locked yes)" if locked else ""
+    pl_str = ""
+    if placement_sheetname:
+        esc_sh = placement_sheetname.replace("\\", "\\\\").replace('"', '\\"')
+        pl_str = f'\n\t\t(placement\n\t\t\t(enabled yes)\n\t\t\t(sheetname "{esc_sh}")\n\t\t)'
+    safe_name = name.replace("\\", "\\\\").replace('"', '\\"')
+    node = _cst.parse(
+        (
+            f"(zone{lk_str}"
+            f"\n\t\t{lyr_expr}"
+            f'\n\t\t(uuid "{_gen_uuid()}")'
+            f'\n\t\t(name "{safe_name}")'
+            f"\n\t\t(hatch edge 0.5)"
+            f"\n\t\t(connect_pads\n\t\t\t(clearance 0)\n\t\t)"
+            f"\n\t\t(min_thickness 0.25)"
+            f"\n\t\t(keepout"
+            f"\n\t\t\t(tracks {'allowed' if allow_tracks else 'not_allowed'})"
+            f"\n\t\t\t(vias {'allowed' if allow_vias else 'not_allowed'})"
+            f"\n\t\t\t(pads {'allowed' if allow_pads else 'not_allowed'})"
+            f"\n\t\t\t(copperpour {'allowed' if allow_copperpour else 'not_allowed'})"
+            f"\n\t\t\t(footprints {'allowed' if allow_footprints else 'not_allowed'})"
+            f"\n\t\t)"
+            f"{pl_str}"
+            f"\n\t\t(polygon\n\t\t\t(pts\n\t\t\t\t{pts_str}\n\t\t\t)\n\t\t)\n\t)"
+        ).encode("utf-8")
+    ).lists[0]
+    _splice_pcb_zone(root, node)
+    _atomic_write(key, _cst.serialize(tree))
+    return {"name": name, "layers": zone_layers, "corners": len(corners), "locked": locked, "placement_sheetname": placement_sheetname or None}
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def configure_pcb_teardrops(
+    enable: bool = True,
+    references: list[str] | None = None,
+    include_vias: bool = True,
+    curved_edges: bool = False,
+    best_length_ratio: float = 0.5,
+    max_length: float = 1.0,
+    best_width_ratio: float = 1.0,
+    max_width: float = 2.0,
+    pad_zone_connect: int | None = None,
+    pcb_path: str = PCB_PATH,
+) -> dict:
+    """Apply native KiCad 10 teardrop parameters on pads and/or vias, plus optional pad zone_connect."""
+    if pad_zone_connect is not None and pad_zone_connect not in (0, 1, 2, 3):
+        raise ToolError("pad_zone_connect must be 0 (none), 1 (thermal), 2 (solid), or 3 (tht_only).")
+    tree, root, key = _open_pcb_cst(pcb_path)
+    ref_set = set(references) if references is not None else None
+    td_bytes = (
+        f"(teardrops"
+        f"\n\t\t\t(best_length_ratio {best_length_ratio:g})"
+        f"\n\t\t\t(max_length {max_length:g})"
+        f"\n\t\t\t(best_width_ratio {best_width_ratio:g})"
+        f"\n\t\t\t(max_width {max_width:g})"
+        f"\n\t\t\t(curved_edges {'yes' if curved_edges else 'no'})"
+        f"\n\t\t\t(filter_ratio 0.9)"
+        f"\n\t\t\t(enabled {'yes' if enable else 'no'})"
+        f"\n\t\t\t(allow_two_segments yes)"
+        f"\n\t\t\t(prefer_zone_connections yes)"
+        f"\n\t\t)"
+    ).encode("utf-8")
+
+    pads_updated = 0
+    vias_updated = 0
+    for fp in root.find_all("footprint"):
+        ref = _fp_prop_cst(fp, "Reference")
+        if ref_set is not None and ref not in ref_set:
+            continue
+        for pad in fp.find_all("pad"):
+            for old in list(pad.find_all("teardrops")):
+                pad.remove_child(old)
+            td_node = _cst.parse(td_bytes).lists[0]
+            anchor = pad.find("uuid")
+            if anchor is not None:
+                pad.insert_before(anchor, td_node, sep=b"\n\t\t\t")
+            else:
+                pad.append_child(td_node, b"\n\t\t\t")
+            if pad_zone_connect is not None:
+                for old in list(pad.find_all("zone_connect")):
+                    pad.remove_child(old)
+                zc = _cst.parse(f"(zone_connect {pad_zone_connect})".encode()).lists[0]
+                td_ref = pad.find("teardrops")
+                pad.insert_before(td_ref, zc, sep=b"\n\t\t\t")
+            pads_updated += 1
+
+    if include_vias:
+        for via in root.find_all("via"):
+            for old in list(via.find_all("teardrops")):
+                via.remove_child(old)
+            td_node = _cst.parse(td_bytes).lists[0]
+            anchor = via.find("net") or via.find("uuid")
+            if anchor is not None:
+                via.insert_before(anchor, td_node, sep=b"\n\t\t")
+            else:
+                via.append_child(td_node, b"\n\t\t")
+            vias_updated += 1
+
+    _BOARD_CACHE.pop(key, None)
+    _atomic_write(key, _cst.serialize(tree))
+    return {"pads_updated": pads_updated, "vias_updated": vias_updated, "enabled": enable}
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def add_zone_cutout(
+    corners: list[PointSpec],
+    zone_name: str = "",
+    net_name: str = "",
+    layer: str = "",
+    pcb_path: str = PCB_PATH,
+) -> dict:
+    """Append a cutout hole polygon inside matching copper zone(s) (KiCad 10 ZONE::NewHole)."""
+    if len(corners) < 3:
+        raise ToolError("At least 3 corners are required for a cutout polygon.")
+    if not zone_name and not net_name and not layer:
+        raise ToolError("Provide at least one filter: zone_name, net_name, or layer.")
+    tree, root, key = _open_pcb_cst(pcb_path)
+    if layer:
+        _resolve_layer_cst(root, layer, copper_only=True)
+    version, bound = _board_version(root), _bound_names(root)
+    pts_str = " ".join(
+        f"(xy {_num(_snap(float(c['x']), PCB_IU_PER_MM), PCB_IU_PER_MM)} {_num(_snap(float(c['y']), PCB_IU_PER_MM), PCB_IU_PER_MM)})"
+        for c in corners
+    )
+    hole_bytes = f"(polygon\n\t\t\t(pts\n\t\t\t\t{pts_str}\n\t\t\t)\n\t\t)".encode("utf-8")
+    matched = 0
+    for z in root.find_all("zone"):
+        if z.find("keepout") is not None:
+            continue
+        if zone_name:
+            zn = z.find("name")
+            if zn is None or len(zn.atoms) < 2 or zn.atoms[1].text != zone_name:
+                continue
+        if net_name and _read_net_name(z, version, bound) != net_name:
+            continue
+        if layer and layer not in _zone_layers(z):
+            continue
+        z.append_child(_cst.parse(hole_bytes).lists[0], b"\n\t\t")
+        matched += 1
+    if not matched:
+        raise ToolError("No copper zone matched the provided filters.")
+    _BOARD_CACHE.pop(key, None)
+    _atomic_write(key, _cst.serialize(tree))
+    return {"zones_updated": matched, "corners": len(corners)}
+
+
+@mcp.tool(annotations=_DESTRUCTIVE)
+def remove_pcb_zone(
+    name: str = "",
+    net_name: str = "",
+    layer: str = "",
+    uuid: str = "",
+    is_keepout: bool | None = None,
+    pcb_path: str = PCB_PATH,
+) -> dict:
+    """Remove matching copper or keepout/rule-area zone(s) from the PCB."""
+    if not any((name, net_name, layer, uuid)) and is_keepout is None:
+        raise ToolError("At least one filter is required.")
+    tree, root, key = _open_pcb_cst(pcb_path)
+    version, bound = _board_version(root), _bound_names(root)
+    removed = 0
+    for z in list(root.find_all("zone")):
+        ko = z.find("keepout") is not None
+        if is_keepout is not None and ko != is_keepout:
+            continue
+        if name:
+            zn = z.find("name")
+            if zn is None or len(zn.atoms) < 2 or zn.atoms[1].text != name:
+                continue
+        if uuid:
+            un = z.find("uuid")
+            if un is None or len(un.atoms) < 2 or un.atoms[1].text != uuid:
+                continue
+        if net_name and _read_net_name(z, version, bound) != net_name:
+            continue
+        if layer and layer not in _zone_layers(z):
+            continue
+        root.children.remove(z)
+        removed += 1
+    if removed:
+        _BOARD_CACHE.pop(key, None)
+        _atomic_write(key, _cst.serialize(tree))
+    return {"zones_removed": removed}
+
+
+@mcp.tool(annotations=_DESTRUCTIVE)
+def clear_zone_fills(
+    net_name: str = "",
+    layer: str = "",
+    pcb_path: str = PCB_PATH,
+) -> dict:
+    """Strip cached (filled_polygon ...) blocks from matching copper zones for clean refilling."""
+    tree, root, key = _open_pcb_cst(pcb_path)
+    version, bound = _board_version(root), _bound_names(root)
+    cleared_zones = 0
+    removed_polys = 0
+    for z in root.find_all("zone"):
+        if net_name and _read_net_name(z, version, bound) != net_name:
+            continue
+        if layer and layer not in _zone_layers(z):
+            continue
+        fps = list(z.find_all("filled_polygon"))
+        if fps:
+            for fp in fps:
+                z.remove_child(fp)
+            cleared_zones += 1
+            removed_polys += len(fps)
+    if removed_polys:
+        _BOARD_CACHE.pop(key, None)
+        _atomic_write(key, _cst.serialize(tree))
+    return {"zones_cleared": cleared_zones, "filled_polygons_removed": removed_polys}
+
+
+@mcp.tool(annotations=_DESTRUCTIVE)
+def remove_vias(
+    net_name: str | None = None,
+    x_min: float | None = None,
+    y_min: float | None = None,
+    x_max: float | None = None,
+    y_max: float | None = None,
+    drill: float | None = None,
+    exclude_type_vii: bool = True,
+    exclude_locked: bool = True,
+    pcb_path: str = PCB_PATH,
+) -> dict:
+    """Remove vias matching filters (protecting Type-VII and locked vias by default)."""
+    if all(v is None for v in (net_name, x_min, y_min, x_max, y_max, drill)):
+        raise ToolError("At least one filter is required.")
+    tree, root, key = _open_pcb_cst(pcb_path)
+    version, bound = _board_version(root), _bound_names(root)
+    removed = 0
+    skipped_protected = 0
+    for v in list(root.find_all("via")):
+        nm = _read_net_name(v, version, bound)
+        if net_name is not None and nm != net_name:
+            continue
+        at = v.find("at")
+        if at is None:
+            continue
+        vx, vy = _xy(at)
+        if x_min is not None and vx < x_min:
+            continue
+        if x_max is not None and vx > x_max:
+            continue
+        if y_min is not None and vy < y_min:
+            continue
+        if y_max is not None and vy > y_max:
+            continue
+        if drill is not None:
+            dr = v.find("drill")
+            if dr is None or abs(float(dr.atoms[1].text) - drill) > 0.005:
+                continue
+        cap_n = v.find("capping")
+        fill_n = v.find("filling")
+        is_t7 = (
+            cap_n is not None and len(cap_n.atoms) >= 2 and cap_n.atoms[1].text == "yes"
+            and fill_n is not None and len(fill_n.atoms) >= 2 and fill_n.atoms[1].text == "yes"
+        )
+        if (exclude_type_vii and is_t7) or (exclude_locked and _node_is_locked(v)):
+            skipped_protected += 1
+            continue
+        root.children.remove(v)
+        removed += 1
+    if removed:
+        _BOARD_CACHE.pop(key, None)
+        _atomic_write(key, _cst.serialize(tree))
+    return {"vias_removed": removed, "skipped_protected": skipped_protected}
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def add_arc_trace(
+    start_x: float,
+    start_y: float,
+    mid_x: float,
+    mid_y: float,
+    end_x: float,
+    end_y: float,
+    width: float = 0.25,
+    layer: str = "F.Cu",
+    net: int = 0,
+    locked: bool = False,
+    pcb_path: str = PCB_PATH,
+) -> dict:
+    """Add a native KiCad 10 curved copper (arc ...) trace."""
+    sx, sy, mx, my, ex, ey, w = (
+        _snap(v, PCB_IU_PER_MM) for v in (start_x, start_y, mid_x, mid_y, end_x, end_y, width)
+    )
+    tree, root, key = _open_pcb_cst(pcb_path)
+    _resolve_layer_cst(root, layer, copper_only=True)
+    node = _cst.parse(
+        (
+            f"(arc\n\t\t(start {_num(sx, PCB_IU_PER_MM)} {_num(sy, PCB_IU_PER_MM)})"
+            f"\n\t\t(mid {_num(mx, PCB_IU_PER_MM)} {_num(my, PCB_IU_PER_MM)})"
+            f"\n\t\t(end {_num(ex, PCB_IU_PER_MM)} {_num(ey, PCB_IU_PER_MM)})"
+            f"\n\t\t(width {_num(w, PCB_IU_PER_MM)})"
+            f'\n\t\t(layer "{layer}")'
+            f"\n\t\t(net 0)"
+            f'\n\t\t(uuid "{_gen_uuid()}")\n\t)'
+        ).encode("utf-8")
+    ).lists[0]
+    if locked:
+        _set_node_locked(node, True)
+    _set_item_net(node, root, net)
+    _BOARD_CACHE.pop(key, None)
+    _splice_pcb_node(root, node)
+    _atomic_write(key, _cst.serialize(tree))
+    return {"layer": layer, "width_mm": w, "length_mm": round(_arc_length_mm(node), 4), "locked": locked}
+
+
+def _collect_via_obstacles(root, major: int) -> tuple[list[tuple[float, float, float]], list[tuple[float, float, float, float, float]], list[list[tuple[float, float]]]]:
+    """Collect (pads x,y,r), (segs x1,y1,x2,y2,w/2), and no-via keepout polygons."""
+    pads_obs: list[tuple[float, float, float]] = []
+    segs_obs: list[tuple[float, float, float, float, float]] = []
+    ko_polys: list[list[tuple[float, float]]] = []
+    for fp in root.find_all("footprint"):
+        fat = fp.find("at")
+        if fat is None:
+            continue
+        fx, fy = _xy(fat)
+        fang = float(fat.atoms[3].text) if len(fat.atoms) > 3 else 0.0
+        for p in fp.find_all("pad"):
+            pat, psz = p.find("at"), p.find("size")
+            if pat is None or psz is None:
+                continue
+            bx, by = _transform_local_to_board(fx, fy, fang, *(_xy(pat)), major=major)
+            pw, ph = float(psz.atoms[1].text), float(psz.atoms[2].text)
+            pads_obs.append((bx, by, 0.5 * math.hypot(pw, ph)))
+    for item in root.lists:
+        if item.head == "segment":
+            st, en = item.find("start"), item.find("end")
+            if st is not None and en is not None:
+                hw = 0.5 * float(item.find("width").atoms[1].text)
+                segs_obs.append((float(st.atoms[1].text), float(st.atoms[2].text), float(en.atoms[1].text), float(en.atoms[2].text), hw))
+        elif item.head == "via":
+            at = item.find("at")
+            if at is not None:
+                pads_obs.append((float(at.atoms[1].text), float(at.atoms[2].text), 0.5 * float(item.find("size").atoms[1].text)))
+        elif item.head == "zone":
+            ko = item.find("keepout")
+            if ko is not None:
+                vn = ko.find("vias")
+                if vn is not None and len(vn.atoms) > 1 and vn.atoms[1].text == "not_allowed":
+                    pts = _zone_pts(item)
+                    if pts:
+                        ko_polys.append(pts)
+    return pads_obs, segs_obs, ko_polys
+
+
+def _candidate_via_ok(
+    x: float,
+    y: float,
+    req_r: float,
+    pads_obs: list[tuple[float, float, float]],
+    segs_obs: list[tuple[float, float, float, float, float]],
+    ko_polys: list[list[tuple[float, float]]],
+) -> bool:
+    for poly in ko_polys:
+        if _point_in_polygon(x, y, poly):
+            return False
+    for px, py, pr in pads_obs:
+        if math.hypot(x - px, y - py) < req_r + pr:
+            return False
+    for x1, y1, x2, y2, hw in segs_obs:
+        if _seg_pt_dist(x, y, x1, y1, x2, y2) < req_r + hw:
+            return False
+    return True
+
+
+def _sample_via_candidates(corners: list[PointSpec], mode: str, pitch_mm: float, close_poly: bool = True) -> list[tuple[float, float]]:
+    pts = [(float(c["x"]), float(c["y"])) for c in corners]
+    cands: list[tuple[float, float]] = []
+    if mode == "perimeter":
+        n_edges = len(pts) if close_poly else len(pts) - 1
+        for i in range(n_edges):
+            x1, y1 = pts[i]
+            x2, y2 = pts[(i + 1) % len(pts)]
+            L = math.hypot(x2 - x1, y2 - y1)
+            if L < 1e-6:
+                continue
+            steps = max(1, int(round(L / max(pitch_mm, 0.2))))
+            for k in range(steps):
+                t = k / steps
+                cands.append((x1 + t * (x2 - x1), y1 + t * (y2 - y1)))
+        if not close_poly:
+            cands.append(pts[-1])
+    else:
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        x = min(xs)
+        while x <= max(xs) + 1e-6:
+            y = min(ys)
+            while y <= max(ys) + 1e-6:
+                if _point_in_polygon(x, y, pts):
+                    cands.append((x, y))
+                y += pitch_mm
+            x += pitch_mm
+    return cands
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def add_via_stitching(
+    net_name: str,
+    corners: list[PointSpec],
+    mode: Literal["perimeter", "grid"] = "perimeter",
+    pitch_mm: float = 2.0,
+    size: float = 0.60,
+    drill: float = 0.30,
+    layers: list[str] | None = None,
+    min_clearance_mm: float = 0.45,
+    ipc4761_type: Literal["default", "tented", "type_vii_filled_capped"] = "default",
+    free: bool = True,
+    locked: bool = False,
+    pcb_path: str = PCB_PATH,
+) -> dict:
+    """Place DRC-safe stitching vias along a perimeter or inside a polygon, skipping obstacles."""
+    if len(corners) < (2 if mode == "perimeter" else 3):
+        raise ToolError("Insufficient corners for stitching mode.")
+    if pitch_mm <= 0:
+        raise ToolError("pitch_mm must be > 0.")
+    tree, root, key = _open_pcb_cst(pcb_path)
+    via_layers = layers or ["F.Cu", "B.Cu"]
+    for name in via_layers:
+        _resolve_layer_cst(root, name, copper_only=True)
+    net_num = _resolve_net_cst(root, net_name)
+    major = _board_major(root)
+    pads_obs, segs_obs, ko_polys = _collect_via_obstacles(root, major)
+    req_r = min_clearance_mm + 0.5 * size
+    cands = _sample_via_candidates(corners, mode, pitch_mm, close_poly=(len(corners) >= 3))
+    placed = 0
+    skipped = 0
+    _BOARD_CACHE.pop(key, None)
+    for cx, cy in cands:
+        sx, sy = _snap(cx, PCB_IU_PER_MM), _snap(cy, PCB_IU_PER_MM)
+        if not _candidate_via_ok(sx, sy, req_r, pads_obs, segs_obs, ko_polys):
+            skipped += 1
+            continue
+        vnode = _VIA_TPL.copy()
+        at = vnode.find("at")
+        at.atoms[1].set_text(_num(sx, PCB_IU_PER_MM))
+        at.atoms[2].set_text(_num(sy, PCB_IU_PER_MM))
+        vnode.find("size").atoms[1].set_text(_num(_snap(size, PCB_IU_PER_MM), PCB_IU_PER_MM))
+        vnode.find("drill").atoms[1].set_text(_num(_snap(drill, PCB_IU_PER_MM), PCB_IU_PER_MM))
+        ln = vnode.find("layers")
+        tpl_a = ln.atoms[1]
+        del ln.children[1:]
+        for lyr in via_layers:
+            a = tpl_a.copy()
+            a.sep = b" "
+            a.set_text(lyr)
+            ln.children.append(a)
+        if locked:
+            _set_node_locked(vnode, True)
+        if free:
+            fnode = _cst.parse(b"(free yes)").lists[0]
+            vnode.insert_before(vnode.find("net"), fnode, sep=b"\n\t\t")
+        _set_item_net(vnode, root, net_num)
+        _apply_ipc4761_via(vnode, ipc4761_type)
+        vnode.find("uuid").atoms[1].set_text(_gen_uuid())
+        _splice_pcb_node(root, vnode)
+        pads_obs.append((sx, sy, 0.5 * size))
+        placed += 1
+    if placed:
+        _atomic_write(key, _cst.serialize(tree))
+    return {"net": net_name, "mode": mode, "placed_vias": placed, "skipped_obstacles": skipped}
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def add_guard_ring(
+    net_name: str,
+    corners: list[PointSpec],
+    width: float = 0.25,
+    layer: str = "F.Cu",
+    close_ring: bool = True,
+    stitch_vias: bool = True,
+    via_pitch_mm: float = 2.0,
+    via_size: float = 0.60,
+    via_drill: float = 0.30,
+    mask_opening_layer: str = "",
+    locked: bool = True,
+    pcb_path: str = PCB_PATH,
+) -> dict:
+    """Create a precision metrology guard ring trace with optional stitching vias and mask window."""
+    if len(corners) < (3 if close_ring else 2):
+        raise ToolError("Insufficient corners for guard ring.")
+    tree, root, key = _open_pcb_cst(pcb_path)
+    _resolve_layer_cst(root, layer, copper_only=True)
+    if mask_opening_layer:
+        _resolve_layer_cst(root, mask_opening_layer)
+    net_num = _resolve_net_cst(root, net_name)
+    major = _board_major(root)
+    pts = [(_snap(float(c["x"]), PCB_IU_PER_MM), _snap(float(c["y"]), PCB_IU_PER_MM)) for c in corners]
+    n_edges = len(pts) if close_ring else len(pts) - 1
+    segs_added = 0
+    _BOARD_CACHE.pop(key, None)
+    for i in range(n_edges):
+        x1, y1 = pts[i]
+        x2, y2 = pts[(i + 1) % len(pts)]
+        if math.hypot(x2 - x1, y2 - y1) < 1e-4:
+            continue
+        node = _SEGMENT_TPL.copy()
+        node.find("start").atoms[1].set_text(_num(x1, PCB_IU_PER_MM))
+        node.find("start").atoms[2].set_text(_num(y1, PCB_IU_PER_MM))
+        node.find("end").atoms[1].set_text(_num(x2, PCB_IU_PER_MM))
+        node.find("end").atoms[2].set_text(_num(y2, PCB_IU_PER_MM))
+        node.find("width").atoms[1].set_text(_num(_snap(width, PCB_IU_PER_MM), PCB_IU_PER_MM))
+        node.find("layer").atoms[1].set_text(layer)
+        if locked:
+            _set_node_locked(node, True)
+        _set_item_net(node, root, net_num)
+        node.find("uuid").atoms[1].set_text(_gen_uuid())
+        _splice_pcb_node(root, node)
+        segs_added += 1
+
+    vias_added = 0
+    if stitch_vias:
+        pads_obs, segs_obs, ko_polys = _collect_via_obstacles(root, major)
+        # Exclude our own guard ring segments from blocking our stitching vias (only check pads/keepouts)
+        cands = _sample_via_candidates(corners, "perimeter", via_pitch_mm, close_poly=close_ring)
+        req_r = 0.25 + 0.5 * via_size
+        for cx, cy in cands:
+            sx, sy = _snap(cx, PCB_IU_PER_MM), _snap(cy, PCB_IU_PER_MM)
+            if not _candidate_via_ok(sx, sy, req_r, pads_obs, [], ko_polys):
+                continue
+            vnode = _VIA_TPL.copy()
+            vnode.find("at").atoms[1].set_text(_num(sx, PCB_IU_PER_MM))
+            vnode.find("at").atoms[2].set_text(_num(sy, PCB_IU_PER_MM))
+            vnode.find("size").atoms[1].set_text(_num(_snap(via_size, PCB_IU_PER_MM), PCB_IU_PER_MM))
+            vnode.find("drill").atoms[1].set_text(_num(_snap(via_drill, PCB_IU_PER_MM), PCB_IU_PER_MM))
+            if locked:
+                _set_node_locked(vnode, True)
+            vnode.insert_before(vnode.find("net"), _cst.parse(b"(free yes)").lists[0], sep=b"\n\t\t")
+            _set_item_net(vnode, root, net_num)
+            vnode.find("uuid").atoms[1].set_text(_gen_uuid())
+            _splice_pcb_node(root, vnode)
+            pads_obs.append((sx, sy, 0.5 * via_size))
+            vias_added += 1
+
+    mask_added = False
+    if mask_opening_layer and len(pts) >= 3:
+        pts_str = " ".join(
+            f"(xy {_num(px, PCB_IU_PER_MM)} {_num(py, PCB_IU_PER_MM)})" for px, py in pts
+        )
+        mnode = _cst.parse(
+            (
+                f"(gr_poly\n\t\t(pts\n\t\t\t{pts_str}\n\t\t)"
+                f"\n\t\t(stroke\n\t\t\t(width 0)\n\t\t\t(type solid)\n\t\t)"
+                f'\n\t\t(fill yes)\n\t\t(layer "{mask_opening_layer}")\n\t\t(uuid "{_gen_uuid()}")\n\t)'
+            ).encode("utf-8")
+        ).lists[0]
+        _splice_after(root, mnode, _GRAPHIC_HEADS, _TRACE_AND_TAIL_HEADS)
+        mask_added = True
+
+    _atomic_write(key, _cst.serialize(tree))
+    return {
+        "net": net_name,
+        "layer": layer,
+        "segments_added": segs_added,
+        "vias_added": vias_added,
+        "mask_opening_added": mask_added,
+    }
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def repeat_pcb_channel_layout(
+    source_refs: list[str],
+    target_refs: list[str],
+    dx: float | None = None,
+    dy: float | None = None,
+    copy_tracks: bool = True,
+    copy_vias: bool = True,
+    copy_zones: bool = True,
+    lock_copied: bool = False,
+    pcb_path: str = PCB_PATH,
+) -> dict:
+    """Replicate placement and copper routing from source_refs onto matching target_refs."""
+    if not source_refs or len(source_refs) != len(target_refs):
+        raise ToolError("source_refs and target_refs must be non-empty lists of equal length.")
+    tree, root, key = _open_pcb_cst(pcb_path)
+    layers = _board_flip_layers(root)
+    version, bound = _board_version(root), _bound_names(root)
+    fp_map = {_fp_prop_cst(fp, "Reference"): fp for fp in root.find_all("footprint")}
+    for r in source_refs + target_refs:
+        if r not in fp_map:
+            raise ToolError(f"Footprint {r!r} not found.")
+
+    s0_at = fp_map[source_refs[0]].find("at")
+    t0_at = fp_map[target_refs[0]].find("at")
+    off_x = (float(t0_at.atoms[1].text) - float(s0_at.atoms[1].text)) if dx is None else float(dx)
+    off_y = (float(t0_at.atoms[2].text) - float(s0_at.atoms[2].text)) if dy is None else float(dy)
+
+    net_map: dict[str, str] = {}
+    xs: list[float] = []
+    ys: list[float] = []
+    _BOARD_CACHE.pop(key, None)
+    for sref, tref in zip(source_refs, target_refs):
+        sfp, tfp = fp_map[sref], fp_map[tref]
+        sat = sfp.find("at")
+        sx, sy = float(sat.atoms[1].text), float(sat.atoms[2].text)
+        srot = float(sat.atoms[3].text) if len(sat.atoms) > 3 else 0.0
+        xs.append(sx)
+        ys.append(sy)
+        _fp_translate(tfp, _num(_snap(sx + off_x, PCB_IU_PER_MM), PCB_IU_PER_MM), _num(_snap(sy + off_y, PCB_IU_PER_MM), PCB_IU_PER_MM), layers.major)
+        if _fp_is_back(sfp) != _fp_is_back(tfp):
+            _fp_flip(tfp, layers)
+        _fp_rotate_to(tfp, srot, layers.major)
+        tpads = {p.atoms[1].text: p for p in tfp.find_all("pad")}
+        for sp in sfp.find_all("pad"):
+            pnum = sp.atoms[1].text
+            sn = _read_net_name(sp, version, bound)
+            if sn and pnum in tpads:
+                tn = _read_net_name(tpads[pnum], version, bound)
+                if tn:
+                    net_map[sn] = tn
+
+    name_to_num = {nm: num for num, nm in _net_table(root)}
+    bx0, by0, bx1, by1 = min(xs) - 3.0, min(ys) - 3.0, max(xs) + 3.0, max(ys) + 3.0
+    copied_tracks = 0
+    copied_vias = 0
+    copied_zones = 0
+    for item in list(root.lists):
+        if copy_tracks and item.head in ("segment", "arc"):
+            st, en = item.find("start"), item.find("end")
+            if st is None or en is None:
+                continue
+            x1, y1 = float(st.atoms[1].text), float(st.atoms[2].text)
+            x2, y2 = float(en.atoms[1].text), float(en.atoms[2].text)
+            if not (bx0 <= x1 <= bx1 and by0 <= y1 <= by1 and bx0 <= x2 <= bx1 and by0 <= y2 <= by1):
+                continue
+            sn = _read_net_name(item, version, bound)
+            tn = net_map.get(sn)
+            if not tn or tn not in name_to_num:
+                continue
+            cp = item.copy()
+            for k in ("start", "mid", "end"):
+                pt = cp.find(k)
+                if pt is not None:
+                    pt.atoms[1].set_text(_num(_snap(float(pt.atoms[1].text) + off_x, PCB_IU_PER_MM), PCB_IU_PER_MM))
+                    pt.atoms[2].set_text(_num(_snap(float(pt.atoms[2].text) + off_y, PCB_IU_PER_MM), PCB_IU_PER_MM))
+            if lock_copied:
+                _set_node_locked(cp, True)
+            _set_item_net(cp, root, name_to_num[tn])
+            cp.find("uuid").atoms[1].set_text(_gen_uuid())
+            _splice_pcb_node(root, cp)
+            copied_tracks += 1
+        elif copy_vias and item.head == "via":
+            at = item.find("at")
+            if at is None:
+                continue
+            vx, vy = _xy(at)
+            if not (bx0 <= vx <= bx1 and by0 <= vy <= by1):
+                continue
+            sn = _read_net_name(item, version, bound)
+            tn = net_map.get(sn)
+            if not tn or tn not in name_to_num:
+                continue
+            cp = item.copy()
+            cp.find("at").atoms[1].set_text(_num(_snap(vx + off_x, PCB_IU_PER_MM), PCB_IU_PER_MM))
+            cp.find("at").atoms[2].set_text(_num(_snap(vy + off_y, PCB_IU_PER_MM), PCB_IU_PER_MM))
+            if lock_copied:
+                _set_node_locked(cp, True)
+            _set_item_net(cp, root, name_to_num[tn])
+            cp.find("uuid").atoms[1].set_text(_gen_uuid())
+            _splice_pcb_node(root, cp)
+            copied_vias += 1
+        elif copy_zones and item.head == "zone" and item.find("keepout") is None:
+            pts = _zone_pts(item)
+            if not pts or not all(bx0 <= px <= bx1 and by0 <= py <= by1 for px, py in pts):
+                continue
+            sn = _read_net_name(item, version, bound)
+            tn = net_map.get(sn)
+            if not tn or tn not in name_to_num:
+                continue
+            cp = item.copy()
+            for poly in cp.find_all("polygon"):
+                pnd = poly.find("pts")
+                if pnd is not None:
+                    for xy in pnd.find_all("xy"):
+                        xy.atoms[1].set_text(_num(_snap(float(xy.atoms[1].text) + off_x, PCB_IU_PER_MM), PCB_IU_PER_MM))
+                        xy.atoms[2].set_text(_num(_snap(float(xy.atoms[2].text) + off_y, PCB_IU_PER_MM), PCB_IU_PER_MM))
+            for fp_poly in list(cp.find_all("filled_polygon")):
+                cp.remove_child(fp_poly)
+            if lock_copied:
+                _set_node_locked(cp, True)
+            _set_item_net(cp, root, name_to_num[tn])
+            cp.find("uuid").atoms[1].set_text(_gen_uuid())
+            _splice_pcb_zone(root, cp)
+            copied_zones += 1
+
+    _atomic_write(key, _cst.serialize(tree))
+    return {
+        "dx_mm": round(off_x, 4),
+        "dy_mm": round(off_y, 4),
+        "footprints_moved": len(target_refs),
+        "copied_tracks": copied_tracks,
+        "copied_vias": copied_vias,
+        "copied_zones": copied_zones,
+        "mapped_nets": len(net_map),
+    }
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def set_pcb_component_classes(
+    references: list[str],
+    classes: list[str],
+    pcb_path: str = PCB_PATH,
+) -> dict:
+    """Set or clear KiCad 10 (component_classes (class "...") ...) on placed footprints."""
+    if not references:
+        raise ToolError("Provide at least one reference designator.")
+    tree, root, key = _open_pcb_cst(pcb_path)
+    fp_map = {_fp_prop_cst(fp, "Reference"): fp for fp in root.find_all("footprint")}
+    missing = [r for r in references if r not in fp_map]
+    if missing:
+        raise ToolError(f"Footprint(s) not found: {missing}")
+    updated = 0
+    for ref in references:
+        fp = fp_map[ref]
+        for old in list(fp.find_all("component_classes")):
+            fp.remove_child(old)
+        if classes:
+            inner = " ".join(f'(class "{c.replace(chr(34), chr(92) + chr(34))}")' for c in classes)
+            cc_node = _cst.parse(f"(component_classes\n\t\t\t{inner}\n\t\t)".encode("utf-8")).lists[0]
+            anchor = fp.find("path") or fp.find("attr") or fp.find("at")
+            if anchor is not None:
+                fp.insert_before(anchor, cc_node, sep=b"\n\t\t")
+            else:
+                fp.append_child(cc_node, b"\n\t\t")
+        updated += 1
+    _BOARD_CACHE.pop(key, None)
+    _atomic_write(key, _cst.serialize(tree))
+    return {"updated_footprints": updated, "classes": classes}
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def set_net_tie_pad_groups(
+    pad_groups: list[str],
+    reference: str = "",
+    pcb_path: str = "",
+    footprint_file_path: str = "",
+) -> dict:
+    """Set or clear KiCad 10 (net_tie_pad_groups "1,2,3,4" ...) on a PCB footprint or .kicad_mod file."""
+    if footprint_file_path:
+        fp_path = Path(footprint_file_path).resolve()
+        if not fp_path.is_file() or fp_path.suffix != ".kicad_mod":
+            raise ToolError(f"Invalid .kicad_mod path: {fp_path}")
+        tree = _cst.parse(fp_path.read_bytes())
+        fp_node = tree.lists[0]
+        save_path = fp_path
+        clear_cache = None
+    elif reference and pcb_path:
+        tree, root, key = _open_pcb_cst(pcb_path)
+        fp_node = _find_fp_cst(root, reference)
+        save_path = Path(key)
+        clear_cache = key
+    else:
+        raise ToolError("Provide either footprint_file_path or (reference + pcb_path).")
+
+    for old in list(fp_node.find_all("net_tie_pad_groups")):
+        fp_node.remove_child(old)
+    if pad_groups:
+        grp_str = " ".join(f'"{g}"' for g in pad_groups)
+        node = _cst.parse(f"(net_tie_pad_groups {grp_str})".encode("utf-8")).lists[0]
+        anchor = fp_node.find("attr") or fp_node.find("pad")
+        if anchor is not None:
+            fp_node.insert_after(anchor, node, sep=b"\n\t\t")
+        else:
+            fp_node.append_child(node, b"\n\t\t")
+    if clear_cache:
+        _BOARD_CACHE.pop(clear_cache, None)
+    _atomic_write(save_path, _cst.serialize(tree))
+    return {"target": reference or str(save_path), "pad_groups": pad_groups}
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def add_pcb_dimension(
+    start_x: float,
+    start_y: float,
+    end_x: float,
+    end_y: float,
+    height: float = -5.0,
+    layer: str = "Dwgs.User",
+    precision: int = 2,
+    pcb_path: str = PCB_PATH,
+) -> dict:
+    """Add a native KiCad 10 aligned mechanical (dimension ...) annotation."""
+    tree, root, key = _open_pcb_cst(pcb_path)
+    _resolve_layer_cst(root, layer)
+    sx, sy, ex, ey, hh = (_snap(v, PCB_IU_PER_MM) for v in (start_x, start_y, end_x, end_y, height))
+    dist_mm = math.hypot(ex - sx, ey - sy)
+    node = _cst.parse(
+        (
+            f"(dimension\n\t\t(type aligned)"
+            f'\n\t\t(layer "{layer}")'
+            f'\n\t\t(uuid "{_gen_uuid()}")'
+            f"\n\t\t(pts\n\t\t\t(xy {_num(sx, PCB_IU_PER_MM)} {_num(sy, PCB_IU_PER_MM)}) (xy {_num(ex, PCB_IU_PER_MM)} {_num(ey, PCB_IU_PER_MM)})\n\t\t)"
+            f"\n\t\t(height {_num(hh, PCB_IU_PER_MM)})"
+            f'\n\t\t(format\n\t\t\t(prefix "")\n\t\t\t(suffix "")\n\t\t\t(units 3)\n\t\t\t(units_format 1)\n\t\t\t(precision {int(precision)})\n\t\t)'
+            f"\n\t\t(style\n\t\t\t(thickness 0.1)\n\t\t\t(arrow_length 1.27)\n\t\t\t(text_position_mode 0)"
+            f"\n\t\t\t(extension_height 0.58642)\n\t\t\t(extension_offset 0.5)\n\t\t\t(keep_text_aligned yes)\n\t\t)"
+            f"\n\t)"
+        ).encode("utf-8")
+    ).lists[0]
+    _BOARD_CACHE.pop(key, None)
+    _splice_after(root, node, _GRAPHIC_HEADS, _TRACE_AND_TAIL_HEADS)
+    _atomic_write(key, _cst.serialize(tree))
+    return {"layer": layer, "distance_mm": round(dist_mm, 3), "height_mm": hh}
+
+
+@mcp.tool(annotations=_ADDITIVE)
+def add_pcb_textbox(
+    text: str,
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    layer: str = "Cmts.User",
+    font_size: float = 1.0,
+    border: bool = True,
+    pcb_path: str = PCB_PATH,
+) -> dict:
+    """Add a native KiCad 10 (gr_text_box ...) note onto a PCB layer."""
+    tree, root, key = _open_pcb_cst(pcb_path)
+    _resolve_layer_cst(root, layer)
+    sx, sy, ex, ey, fs = (_snap(v, PCB_IU_PER_MM) for v in (x1, y1, x2, y2, font_size))
+    esc_txt = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    border_str = "yes" if border else "no"
+    node = _cst.parse(
+        (
+            f'(gr_text_box "{esc_txt}"'
+            f"\n\t\t(start {_num(sx, PCB_IU_PER_MM)} {_num(sy, PCB_IU_PER_MM)})"
+            f"\n\t\t(end {_num(ex, PCB_IU_PER_MM)} {_num(ey, PCB_IU_PER_MM)})"
+            f'\n\t\t(layer "{layer}")'
+            f'\n\t\t(uuid "{_gen_uuid()}")'
+            f"\n\t\t(effects\n\t\t\t(font\n\t\t\t\t(size {_num(fs, PCB_IU_PER_MM)} {_num(fs, PCB_IU_PER_MM)})\n\t\t\t\t(thickness 0.15)\n\t\t\t)\n\t\t)"
+            f"\n\t\t(stroke\n\t\t\t(width 0.12)\n\t\t\t(type solid)\n\t\t)"
+            f"\n\t\t(border {border_str})\n\t)"
+        ).encode("utf-8")
+    ).lists[0]
+    _BOARD_CACHE.pop(key, None)
+    _splice_after(root, node, _GRAPHIC_HEADS, _TRACE_AND_TAIL_HEADS)
+    _atomic_write(key, _cst.serialize(tree))
+    return {"layer": layer, "text_length": len(text)}
+
+
+@mcp.tool(annotations=_DESTRUCTIVE)
+def remove_pcb_graphics(
+    layer: str = "",
+    graphic_type: str = "",
+    bbox: list[float] | None = None,
+    pcb_path: str = PCB_PATH,
+) -> dict:
+    """Remove matching non-copper graphic items (gr_line, gr_poly, gr_text, gr_text_box, dimension, ...)."""
+    if not layer and not graphic_type and not bbox:
+        raise ToolError("Provide at least one filter: layer, graphic_type, or bbox.")
+    if layer == "Edge.Cuts" and not (graphic_type and bbox):
+        raise ToolError("Removing Edge.Cuts graphics requires explicit graphic_type and bbox.")
+    valid_heads = ("gr_line", "gr_rect", "gr_circle", "gr_arc", "gr_poly", "gr_curve", "gr_text", "gr_text_box", "dimension")
+    tree, root, key = _open_pcb_cst(pcb_path)
+    removed = 0
+    for item in list(root.lists):
+        if item.head not in valid_heads:
+            continue
+        if graphic_type and item.head != graphic_type:
+            continue
+        if layer:
+            ln = item.find("layer")
+            if ln is None or ln.atoms[1].text != layer:
+                continue
+        if bbox is not None:
+            if len(bbox) != 4:
+                raise ToolError("bbox must be [x_min, y_min, x_max, y_max].")
+            pts: list[tuple[float, float]] = []
+            for k in ("start", "end", "center", "at"):
+                pt = item.find(k)
+                if pt is not None and len(pt.atoms) >= 3:
+                    pts.append((float(pt.atoms[1].text), float(pt.atoms[2].text)))
+            pnd = item.find("pts")
+            if pnd is not None:
+                for xy in pnd.find_all("xy"):
+                    pts.append((float(xy.atoms[1].text), float(xy.atoms[2].text)))
+            if not pts or not all(bbox[0] <= px <= bbox[2] and bbox[1] <= py <= bbox[3] for px, py in pts):
+                continue
+        root.children.remove(item)
+        removed += 1
+    if removed:
+        _BOARD_CACHE.pop(key, None)
+        _atomic_write(key, _cst.serialize(tree))
+    return {"graphics_removed": removed}
+
+
+@mcp.tool(annotations=_EXPORT)
+def export_pcb_stats(
+    pcb_path: str = PCB_PATH,
+    output_path: str = "",
+    subtract_holes_from_board: bool = True,
+    subtract_holes_from_copper: bool = True,
+) -> dict:
+    """Run KiCad 10 `kicad-cli pcb export stats --format json --units mm` and return parsed JSON."""
+    _require_kicad_path(pcb_path, "board")
+    with tempfile.TemporaryDirectory() as td:
+        out_f = Path(output_path).resolve() if output_path else Path(td) / "stats.json"
+        cmd = ["pcb", "export", "stats", "--format", "json", "--units", "mm", "--output", str(out_f)]
+        if subtract_holes_from_board:
+            cmd.append("--subtract-holes-from-board")
+        if subtract_holes_from_copper:
+            cmd.append("--subtract-holes-from-copper")
+        cmd.append(pcb_path)
+        res = _run_cli(cmd, check=False)
+        if res.returncode != 0 or not out_f.is_file():
+            raise ToolError(f"export stats failed: {res.stderr.strip() or res.stdout.strip()}")
+        return json.loads(out_f.read_text(encoding="utf-8"))
 
 
 def main():

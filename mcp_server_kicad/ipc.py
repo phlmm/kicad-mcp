@@ -155,6 +155,38 @@ def live_kicad_variant_control(
     raise ToolError(f"Unsupported action '{action}'.")
 
 
+@mcp.tool(annotations=_ADDITIVE)
+def live_kicad_board_control(
+    action: Literal["summary", "selection", "save"],
+    socket_path: str = "",
+) -> dict:
+    """Inspect or save a live open KiCad 10 board via kipy IPC."""
+    kicad, _ = _connect_kicad(socket_path)
+    board = kicad.get_board()
+    if action == "summary":
+        fps = board.get_footprints()
+        trks = board.get_tracks()
+        zones = board.get_zones()
+        return {
+            "action": action,
+            "name": getattr(board, "name", ""),
+            "footprints": len(fps),
+            "tracks": len(trks),
+            "zones": len(zones),
+        }
+    if action == "selection":
+        sel = board.get_selection()
+        return {
+            "action": action,
+            "count": len(sel),
+            "items": [type(it).__name__ for it in sel[:100]],
+        }
+    if action == "save":
+        board.save()
+        return {"action": action, "saved": True}
+    raise ToolError(f"Unsupported action '{action}'.")
+
+
 def main() -> None:
     """Entry point for mcp-server-kicad-ipc console script."""
     mcp.run(transport="stdio")

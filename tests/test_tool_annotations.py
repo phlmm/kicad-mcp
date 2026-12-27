@@ -44,7 +44,13 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
     },
     "footprint": {
         "read_only": ["list_lib_footprints", "get_footprint_info"],
-        "destructive": ["upgrade_footprint_lib", "normalize_footprints_klc", "edit_footprint_pads"],
+        "destructive": [
+            "upgrade_footprint_lib",
+            "normalize_footprints_klc",
+            "edit_footprint_pads",
+            "create_or_replace_footprint",
+            "remove_footprint",
+        ],
         "export": ["export_footprint_svg"],
     },
     "schematic": {
@@ -144,6 +150,7 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "validate_board",
             "list_pcb_vias",
             "list_pcb_groups",
+            "get_net_lengths",
         ],
         "additive": [
             "place_footprint",
@@ -165,6 +172,22 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "batch_move_footprints",
             "add_pcb_circle",
             "normalize_pcb_silkscreen_and_fields",
+            "add_arc_trace",
+            "add_diff_pair_trace",
+            "add_guard_ring",
+            "add_pcb_dimension",
+            "add_pcb_polygon",
+            "add_pcb_rule_area",
+            "add_pcb_textbox",
+            "add_via_stitching",
+            "add_zone_cutout",
+            "configure_pcb_teardrops",
+            "configure_via_tenting",
+            "lock_pcb_items",
+            "repeat_pcb_channel_layout",
+            "set_net_tie_pad_groups",
+            "set_pcb_component_classes",
+            "tune_net_length",
         ],
         "destructive": [
             "remove_footprint",
@@ -172,6 +195,10 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "remove_dangling_tracks",
             "upgrade_pcb",
             "remove_pcb_group",
+            "clear_zone_fills",
+            "remove_pcb_graphics",
+            "remove_pcb_zone",
+            "remove_vias",
             # `output` is a full file path the caller supplies, unguarded.
             "export_ipc2581",
         ],
@@ -184,6 +211,7 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "export_interactive_bom",
             "export_odb",
             "export_ipcd356",
+            "export_pcb_stats",
         ],
     },
     "project": {
@@ -210,6 +238,7 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
             "set_project_netclass",
             "manage_design_variants",
             "place_design_block",
+            "place_pcb_design_block",
             "add_custom_drc_rule",
             "create_jobset",
             "style_hierarchical_sheet",
@@ -238,7 +267,7 @@ _EXPECTED: dict[str, dict[str, list[str]]] = {
     },
     "ipc": {
         "read_only": ["get_kicad_ipc_status"],
-        "additive": ["live_kicad_variant_control"],
+        "additive": ["live_kicad_variant_control", "live_kicad_board_control"],
     },
 }
 

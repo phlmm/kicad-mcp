@@ -186,10 +186,12 @@ class PcbFootprintItem(BaseModel):
 
 
 class TraceSegmentItem(BaseModel):
-    type: str  # "segment" or "via"
-    # segment fields
+    type: str  # "segment", "arc", or "via"
+    # segment / arc fields
     start_x: float | None = None
     start_y: float | None = None
+    mid_x: float | None = None
+    mid_y: float | None = None
     end_x: float | None = None
     end_y: float | None = None
     width: float | None = None
