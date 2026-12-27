@@ -745,7 +745,7 @@ def test_m5_batch_move_circle_rules_and_silkscreen(tmp_path: Path):
     schematic.place_component("Device:R", "R501", "1k", 90, 80, schematic_path=str(hsch), project_path=str(hpro))
     schematic.set_component_property("R501", "Footprint", "Resistor_SMD:R_0402_1005Metric", schematic_path=str(hsch))
     schematic.set_component_variant("R501", "FOSS", dnp=True, schematic_path=str(hsch))
-    schematic.set_component_variant("R501", "PRO", dnp=False, schematic_path=str(hsch))
+    schematic.set_component_variant("R501", "PRO", dnp=False, fields={"Value": "1k_PRO"}, schematic_path=str(hsch))
     hbom = schematic.export_bom(
         schematic_path=str(hsch),
         output_dir=str(healed_dir / "bom"),
@@ -756,15 +756,18 @@ def test_m5_batch_move_circle_rules_and_silkscreen(tmp_path: Path):
     )
     assert "U26B?" not in Path(hbom.path).read_text(encoding="utf-8")
 
-    # update_pcb_from_schematic syncs KiCad 10 (variant (name ...) (dnp yes|no)) onto PCB footprints
+    # update_pcb_from_schematic syncs KiCad 10 (variant (name ...) (dnp yes|no) (field ...)) onto PCB footprints
     hpcb = healed_dir / "hu.kicad_pcb"
     pcb.create_pcb(str(hpcb), width_mm=30.0, height_mm=30.0, copper_layers=2, overwrite=True)
     pcb.update_pcb_from_schematic(schematic_path=str(hsch), pcb_path=str(hpcb), project_path=str(hpro))
-    assert '(variant (name "FOSS") (dnp yes))' in hpcb.read_text(encoding="utf-8")
+    hpcb_txt = hpcb.read_text(encoding="utf-8")
+    assert '(variant (name "FOSS") (dnp yes))' in hpcb_txt
+    assert '(variant (name "PRO") (dnp no) (field (name "Value") (value "1k_PRO")))' in hpcb_txt
     pos_foss = pcb.export_positions(pcb_path=str(hpcb), output_dir=str(healed_dir), variant="FOSS", exclude_dnp=True, smd_only=False)
     assert "R501" not in Path(pos_foss.path).read_text(encoding="utf-8")
     pos_pro = pcb.export_positions(pcb_path=str(hpcb), output_dir=str(healed_dir), variant="PRO", exclude_dnp=True, smd_only=False)
-    assert "R501" in Path(pos_pro.path).read_text(encoding="utf-8")
+    pos_pro_txt = Path(pos_pro.path).read_text(encoding="utf-8")
+    assert "R501" in pos_pro_txt and "1k_PRO" in pos_pro_txt
 
 
 

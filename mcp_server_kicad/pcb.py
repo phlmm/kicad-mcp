@@ -3501,9 +3501,9 @@ def fill_zones(pcb_path: str = PCB_PATH) -> FillZonesResult:
     return FillZonesResult(zones_filled=filled, status="ok")
 
 
-def _collect_sch_variant_dnp(sch_path: str) -> dict[str, dict[str, bool]]:
-    """Walk schematic + child Sheetfiles to collect {ref: {variant_name: dnp_bool}}."""
-    out: dict[str, dict[str, bool]] = {}
+def _collect_sch_variant_dnp(sch_path: str) -> dict[str, dict[str, dict[str, object]]]:
+    """Walk schematic + child Sheetfiles to collect {ref: {variant: {"dnp": bool|None, "fields": dict}}}."""
+    out: dict[str, dict[str, dict[str, object]]] = {}
     seen: set[Path] = set()
 
     def _walk(fp: Path) -> None:
@@ -3536,9 +3536,17 @@ def _collect_sch_variant_dnp(sch_path: str) -> dict[str, dict[str, bool]]:
                         vname = nm.atoms[1].text if nm is not None and len(nm.atoms) > 1 else ""
                         if not vname:
                             continue
+                        entry = out.setdefault(ref, {}).setdefault(vname, {"dnp": None, "fields": {}})
                         dnode = vnode.find("dnp")
                         if dnode is not None and len(dnode.atoms) > 1:
-                            out.setdefault(ref, {})[vname] = dnode.atoms[1].text == "yes"
+                            entry["dnp"] = dnode.atoms[1].text == "yes"
+                        fmap = entry["fields"]
+                        assert isinstance(fmap, dict)
+                        for fnode in vnode.find_all("field"):
+                            fn = fnode.find("name")
+                            fv = fnode.find("value")
+                            if fn is not None and fv is not None and len(fn.atoms) > 1 and len(fv.atoms) > 1:
+                                fmap[fn.atoms[1].text] = fv.atoms[1].text
         for sh in root.find_all("sheet"):
             for prop in sh.find_all("property"):
                 if len(prop.atoms) >= 3 and prop.atoms[1].text == "Sheetfile":
@@ -3549,8 +3557,8 @@ def _collect_sch_variant_dnp(sch_path: str) -> dict[str, dict[str, bool]]:
     return out
 
 
-def _sync_fp_variants(fp, var_map: dict[str, bool]) -> bool:
-    """Sync KiCad 10 (variant (name ...) (dnp yes|no)) children on a PCB footprint."""
+def _sync_fp_variants(fp, var_map: dict[str, dict[str, object]]) -> bool:
+    """Sync KiCad 10 (variant (name ...) (dnp yes|no) (field (name ...) (value ...))) on a PCB footprint."""
     changed = False
     existing = list(fp.find_all("variant"))
     for ex in existing:
@@ -3560,9 +3568,20 @@ def _sync_fp_variants(fp, var_map: dict[str, bool]) -> bool:
         return changed
     anchor = fp.find("attr") or fp.find("path") or fp.find("layer")
     for vname in sorted(var_map):
-        dnp_txt = "yes" if var_map[vname] else "no"
+        info = var_map[vname]
         v_esc = vname.replace("\\", "\\\\").replace('"', '\\"')
-        vnode = _cst.parse(f'(variant (name "{v_esc}") (dnp {dnp_txt}))'.encode("utf-8")).lists[0]
+        parts = [f'(variant (name "{v_esc}")']
+        dnp_val = info.get("dnp")
+        if dnp_val is not None:
+            parts.append(f' (dnp {"yes" if dnp_val else "no"})')
+        fmap = info.get("fields") or {}
+        if isinstance(fmap, dict):
+            for fk in sorted(fmap):
+                fk_esc = str(fk).replace("\\", "\\\\").replace('"', '\\"')
+                fv_esc = str(fmap[fk]).replace("\\", "\\\\").replace('"', '\\"')
+                parts.append(f' (field (name "{fk_esc}") (value "{fv_esc}"))')
+        parts.append(")")
+        vnode = _cst.parse("".join(parts).encode("utf-8")).lists[0]
         if anchor is not None:
             fp.insert_after(anchor, vnode, sep=b"\n\t\t")
             anchor = vnode
@@ -5277,9 +5296,22 @@ def _run_cli_with_3d_overlay(
                     dst.symlink_to(entry)
         for ldir in local_dirs:
             dst = merged / ldir.name
-            if dst.is_symlink() or dst.exists():
+            stock_dir = base_3d / ldir.name
+            if dst.is_symlink() and stock_dir.is_dir():
                 dst.unlink()
-            dst.symlink_to(ldir)
+                dst.mkdir()
+                for entry in stock_dir.iterdir():
+                    (dst / entry.name).symlink_to(entry)
+            if dst.is_dir() and not dst.is_symlink():
+                for entry in ldir.iterdir():
+                    edst = dst / entry.name
+                    if edst.is_symlink() or edst.exists():
+                        edst.unlink()
+                    edst.symlink_to(entry)
+            else:
+                if dst.is_symlink() or dst.exists():
+                    dst.unlink()
+                dst.symlink_to(ldir)
         env = os.environ.copy()
         for var in ("KICAD10_3DMODEL_DIR", "KICAD9_3DMODEL_DIR", "KICAD8_3DMODEL_DIR", "KISYS3DMOD"):
             env[var] = str(merged)
