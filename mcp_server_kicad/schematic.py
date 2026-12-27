@@ -2325,6 +2325,7 @@ def sync_schematic_lib_symbols(
     symbol_lib_path: str = "",
     lib_prefix: str = "PulseSMU",
     pin_number_remaps: dict[str, dict[str, str]] | None = None,
+    symbol_renames: dict[str, str] | None = None,
 ) -> dict:
     """Sync embedded (lib_symbols ...) definitions in a .kicad_sch from a .kicad_sym library.
 
@@ -2371,8 +2372,21 @@ def sync_schematic_lib_symbols(
                 short_name = full_name[len(prefix):]
             elif ":" not in full_name and full_name in lib_map:
                 short_name = full_name
+            elif ":" not in full_name and symbol_renames and full_name in symbol_renames:
+                short_name = full_name
             else:
                 continue
+            renamed_flag = False
+            if symbol_renames and short_name in symbol_renames:
+                old_short = short_name
+                short_name = symbol_renames[old_short]
+                full_name = f"{prefix}{short_name}" if full_name.startswith(prefix) else short_name
+                child.atoms[1].set_text(full_name)
+                for unit in child.find_all("symbol"):
+                    if len(unit.atoms) >= 2 and unit.atoms[1].text.startswith(f"{old_short}_"):
+                        suffix = unit.atoms[1].text[len(old_short) + 1:]
+                        unit.atoms[1].set_text(f"{short_name}_{suffix}")
+                renamed_flag = True
             src_sym = lib_map.get(short_name)
             if src_sym is None:
                 continue
@@ -2380,10 +2394,32 @@ def sync_schematic_lib_symbols(
             clone.atoms[1].set_text(full_name)
             clone.sep = child.sep
             # Replace in lib_symbols.children only if serialized bytes differ
-            if _cst.serialize(clone) != _cst.serialize(child):
+            if renamed_flag or _cst.serialize(clone) != _cst.serialize(child):
                 pos = lib_syms.children.index(child)
                 lib_syms.children[pos] = clone
                 replaced.append(full_name)
+
+    renamed_instances = 0
+    if symbol_renames:
+        prefix = f"{lib_prefix}:"
+        for sym in sch_root.find_all("symbol"):
+            lib_id_n = sym.find("lib_id")
+            if lib_id_n is not None and len(lib_id_n.atoms) >= 2:
+                full_id = lib_id_n.atoms[1].text
+                if full_id.startswith(prefix) and full_id[len(prefix):] in symbol_renames:
+                    new_short = symbol_renames[full_id[len(prefix):]]
+                    lib_id_n.atoms[1].set_text(f"{prefix}{new_short}")
+                    renamed_instances += 1
+                elif ":" not in full_id and full_id in symbol_renames:
+                    lib_id_n.atoms[1].set_text(symbol_renames[full_id])
+                    renamed_instances += 1
+            lib_name_n = sym.find("lib_name")
+            if lib_name_n is not None and len(lib_name_n.atoms) >= 2:
+                ln_val = lib_name_n.atoms[1].text
+                if ln_val.startswith(prefix) and ln_val[len(prefix):] in symbol_renames:
+                    lib_name_n.atoms[1].set_text(f"{prefix}{symbol_renames[ln_val[len(prefix):]]}")
+                elif ":" not in ln_val and ln_val in symbol_renames:
+                    lib_name_n.atoms[1].set_text(symbol_renames[ln_val])
 
     remapped_instances = 0
     if pin_number_remaps:
@@ -3162,14 +3198,24 @@ def _apply_font_effects(
         else:
             font.append_child(col_node, b"\n\t\t\t")
     if justify:
-        tokens = justify.strip().split()
-        j_node = _cst.parse(f"(justify {' '.join(tokens)})".encode("utf-8")).lists[0]
+        raw_tokens = justify.strip().split()
+        valid_tokens = {"left", "right", "top", "bottom", "mirror", "center"}
+        bad_tokens = [t for t in raw_tokens if t not in valid_tokens]
+        if bad_tokens:
+            raise ToolError(
+                f"Invalid justify token(s): {bad_tokens}. Valid: left, right, top, bottom, mirror, center."
+            )
+        tokens = [t for t in raw_tokens if t != "center"]
         old_j = effects_node.find("justify")
-        if old_j is not None:
-            j_node.sep = old_j.sep
-            effects_node.children[effects_node.children.index(old_j)] = j_node
-        else:
-            effects_node.append_child(j_node, b"\n\t\t")
+        if tokens:
+            j_node = _cst.parse(f"(justify {' '.join(tokens)})".encode("utf-8")).lists[0]
+            if old_j is not None:
+                j_node.sep = old_j.sep
+                effects_node.children[effects_node.children.index(old_j)] = j_node
+            else:
+                effects_node.append_child(j_node, b"\n\t\t")
+        elif old_j is not None:
+            effects_node.remove_child(old_j)
     if hide is not None:
         old_h = effects_node.find("hide")
         if hide:

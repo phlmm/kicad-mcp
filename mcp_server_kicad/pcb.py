@@ -1,4 +1,4 @@
-"""KiCad PCB MCP Server — PCB manipulation, DRC, and export tools."""
+"""KiCad PCB MCP Server -- PCB manipulation, DRC, and export tools."""
 
 from __future__ import annotations
 
@@ -5814,7 +5814,7 @@ def autoroute_pcb(
         drc_violations = len(drc.get("violations", []))
         drc_unconnected = len(drc.get("unconnected_items", []))
     except Exception:
-        pass  # DRC is optional — kicad-cli may not be available
+        pass  # DRC is optional -- kicad-cli may not be available
 
     return AutorouteResult(
         routed_path=str(Path(routed_path).resolve()),
@@ -6996,7 +6996,7 @@ def normalize_pcb_silkscreen_and_fields(
             _set_justify(eff, ["mirror"] if back else [])
 
         if auto_offset_refs:
-            # Footprint local pad bbox in board coords
+            # Footprint local pad + own F.Fab/B.Fab body bbox in board coords
             fp_pads = []
             for pad in fp.find_all("pad"):
                 pat, psz = pad.find("at"), pad.find("size")
@@ -7007,11 +7007,38 @@ def normalize_pcb_silkscreen_and_fields(
                     if abs(math.sin(math.radians(pang))) > 0.707:
                         pw, ph = ph, pw
                     fp_pads.append((pbx - pw * 0.5, pby - ph * 0.5, pbx + pw * 0.5, pby + ph * 0.5))
-            if fp_pads:
-                bx0 = min(b[0] for b in fp_pads)
-                by0 = min(b[1] for b in fp_pads)
-                bx1 = max(b[2] for b in fp_pads)
-                by1 = max(b[3] for b in fp_pads)
+            own_fab_boxes: list[tuple[float, float, float, float]] = []
+            for ch in fp.lists:
+                if ch.head not in ("fp_line", "fp_rect", "fp_circle", "fp_poly"):
+                    continue
+                ln = ch.find("layer")
+                if ln is None or ln.atoms[1].text != fab_lyr:
+                    continue
+                if ch.head in ("fp_line", "fp_rect"):
+                    st, en = ch.find("start"), ch.find("end")
+                    if st and en:
+                        p1 = _to_board(fx, fy, fang, float(st.atoms[1].text), float(st.atoms[2].text))
+                        p2 = _to_board(fx, fy, fang, float(en.atoms[1].text), float(en.atoms[2].text))
+                        own_fab_boxes.append((min(p1[0], p2[0]), min(p1[1], p2[1]), max(p1[0], p2[0]), max(p1[1], p2[1])))
+                elif ch.head == "fp_circle":
+                    cn, en = ch.find("center"), ch.find("end")
+                    if cn and en:
+                        cp = _to_board(fx, fy, fang, float(cn.atoms[1].text), float(cn.atoms[2].text))
+                        ep = _to_board(fx, fy, fang, float(en.atoms[1].text), float(en.atoms[2].text))
+                        r = math.hypot(ep[0] - cp[0], ep[1] - cp[1])
+                        own_fab_boxes.append((cp[0] - r, cp[1] - r, cp[0] + r, cp[1] + r))
+                elif ch.head == "fp_poly":
+                    pts_n = ch.find("pts")
+                    if pts_n is not None:
+                        bpts = [_to_board(fx, fy, fang, float(q.atoms[1].text), float(q.atoms[2].text)) for q in pts_n.find_all("xy")]
+                        if bpts:
+                            own_fab_boxes.append((min(q[0] for q in bpts), min(q[1] for q in bpts), max(q[0] for q in bpts), max(q[1] for q in bpts)))
+            body_boxes = fp_pads + own_fab_boxes
+            if body_boxes:
+                bx0 = min(b[0] for b in body_boxes)
+                by0 = min(b[1] for b in body_boxes)
+                bx1 = max(b[2] for b in body_boxes)
+                by1 = max(b[3] for b in body_boxes)
             else:
                 bx0, by0, bx1, by1 = fx - 1.0, fy - 1.0, fx + 1.0, fy + 1.0
             cx, cy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
@@ -7024,6 +7051,8 @@ def normalize_pcb_silkscreen_and_fields(
                 if _box_hits_edge(tb, 0.55):
                     return False, tb
                 if any(_boxes_overlap(tb, pb, 0.55) for pb in pad_boxes[silk_lyr]):
+                    return False, tb
+                if any(_boxes_overlap(tb, fb, 0.20) for fb in own_fab_boxes):
                     return False, tb
                 if any(_boxes_overlap(tb, gb, 0.45) for gb in silk_graphic_boxes[silk_lyr]):
                     return False, tb

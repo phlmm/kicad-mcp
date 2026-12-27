@@ -287,6 +287,7 @@ def add_symbol(
     footprint: str = "",
     datasheet: str = "~",
     rectangles: list[RectangleSpec] | None = None,
+    overwrite: bool = False,
     symbol_lib_path: str = SYM_LIB_PATH,
 ) -> str:
     """Add a new symbol definition to a .kicad_sym library.
@@ -349,9 +350,12 @@ def add_symbol(
     lib_path = Path(symbol_lib_path)
     if lib_path.exists():
         tree, root = _open_sym_lib(str(lib_path))
-        for existing in root.find_all("symbol"):
+        for existing in list(root.find_all("symbol")):
             if existing.atoms[1].text == name:
-                raise ToolError(f"symbol '{name}' already exists in {symbol_lib_path}.")
+                if overwrite:
+                    root.remove_child(existing)
+                else:
+                    raise ToolError(f"symbol '{name}' already exists in {symbol_lib_path}.")
     else:
         _ensure_dir(lib_path.parent, "parent directory")
         tree = _cst.parse(_SYM_LIB_TPL)
@@ -700,6 +704,8 @@ def _insert_hidden_prop(entry, prop_name: str, prop_val: str) -> None:
 def normalize_symbols_klc(
     symbol_lib_path: str = SYM_LIB_PATH,
     default_datasheet: str = "~",
+    datasheet_overrides: dict[str, str] | None = None,
+    symbol_renames: dict[str, str] | None = None,
 ) -> dict:
     """Normalize symbols in a .kicad_sym library for KLC compliance via lossless CST.
 
@@ -730,6 +736,25 @@ def normalize_symbols_klc(
         is_power = entry.find("power") is not None
         props = {p.atoms[1].text: p for p in entry.find_all("property") if len(p.atoms) >= 3}
         changed = False
+        if not is_power and symbol_renames and name in symbol_renames:
+            new_name = symbol_renames[name]
+            old_name = name
+            entry.atoms[1].set_text(new_name)
+            for unit in entry.find_all("symbol"):
+                if len(unit.atoms) >= 2 and unit.atoms[1].text.startswith(f"{old_name}_"):
+                    suffix = unit.atoms[1].text[len(old_name) + 1:]
+                    unit.atoms[1].set_text(f"{new_name}_{suffix}")
+            for pk in ("Value", "ki_keywords"):
+                if pk in props and props[pk].atoms[2].text == old_name:
+                    props[pk].atoms[2].set_text(new_name)
+            name = new_name
+            changed = True
+        elif not is_power and symbol_renames and name in symbol_renames.values():
+            old_names = [k for k, v in symbol_renames.items() if v == name]
+            for pk in ("Value", "ki_keywords"):
+                if pk in props and props[pk].atoms[2].text in old_names:
+                    props[pk].atoms[2].set_text(name)
+                    changed = True
 
         # Ensure Footprint & Datasheet exist and are hidden
         if "Footprint" in props:
@@ -743,14 +768,23 @@ def normalize_symbols_klc(
             props = {p.atoms[1].text: p for p in entry.find_all("property") if len(p.atoms) >= 3}
             changed = True
 
+        target_ds = (
+            datasheet_overrides[name]
+            if (not is_power and datasheet_overrides and name in datasheet_overrides)
+            else None
+        )
         if "Datasheet" in props:
             if _ensure_prop_hidden(props["Datasheet"]):
                 changed = True
-            if not is_power and props["Datasheet"].atoms[2].text == "":
+            if target_ds is not None and props["Datasheet"].atoms[2].text != target_ds:
+                props["Datasheet"].atoms[2].set_text(target_ds)
+                changed = True
+            elif not is_power and props["Datasheet"].atoms[2].text == "":
                 props["Datasheet"].atoms[2].set_text(default_datasheet)
                 changed = True
         else:
-            _insert_hidden_prop(entry, "Datasheet", "" if is_power else default_datasheet)
+            ds_val = "" if is_power else (target_ds if target_ds is not None else default_datasheet)
+            _insert_hidden_prop(entry, "Datasheet", ds_val)
             props = {p.atoms[1].text: p for p in entry.find_all("property") if len(p.atoms) >= 3}
             changed = True
 

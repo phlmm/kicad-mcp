@@ -812,6 +812,237 @@ def edit_footprint_pads(
     }
 
 
+@mcp.tool(annotations=_DESTRUCTIVE)
+def create_or_replace_footprint(
+    pretty_dir: str,
+    name: str,
+    pads: list[dict],
+    courtyard_bbox: dict,
+    fab_bbox: dict,
+    descr: str = "",
+    tags: str = "",
+    attr: str = "smd",
+    silkscreen_lines: list[dict] | None = None,
+    silkscreen_circles: list[dict] | None = None,
+    model_path: str = "",
+    ref_pos: list[float] | None = None,
+    value_pos: list[float] | None = None,
+    replace_existing: bool = True,
+) -> dict:
+    """Create or replace a native KiCad 10 .kicad_mod footprint inside a .pretty library.
+
+    Args:
+        pretty_dir: Path to .pretty directory
+        name: Footprint stem (file will be <pretty_dir>/<name>.kicad_mod)
+        pads: List of pad dicts: {number, type, shape, x, y, size_x, size_y, layers, rratio?, drill?, rot?}
+        courtyard_bbox: {x1, y1, x2, y2, width?} for F.CrtYd rect
+        fab_bbox: {x1, y1, x2, y2, width?} for F.Fab rect
+        descr: Footprint description (include datasheet URL for KLC F9.1)
+        tags: Space-separated tags
+        attr: Footprint attribute (e.g. "smd", "through_hole")
+        silkscreen_lines: Optional list of {x1, y1, x2, y2, width?} on F.SilkS
+        silkscreen_circles: Optional list of {cx, cy, r, width?, fill?} on F.SilkS
+        model_path: Optional 3D model path (e.g. ${KICAD10_3DMODEL_DIR}/Lib.3dshapes/Name.step)
+        ref_pos: Optional [x, y] for Reference on F.SilkS
+        value_pos: Optional [x, y] for Value on F.Fab
+        replace_existing: Allow overwriting an existing file with the same name
+    """
+    pretty_p = Path(pretty_dir).resolve()
+    if not pretty_p.is_dir():
+        raise ToolError(f"'{pretty_dir}' is not a directory.")
+    if not re.fullmatch(r"[A-Za-z0-9._+-]+", name):
+        raise ToolError(f"Invalid footprint name: '{name}'")
+    fp_p = pretty_p / f"{name}.kicad_mod"
+    if fp_p.exists() and not replace_existing:
+        raise ToolError(f"Footprint already exists: {fp_p}")
+
+    def _q(s: str) -> str:
+        return s.replace("\\", "\\\\").replace('"', '\\"')
+
+    cx1, cy1, cx2, cy2 = (
+        float(courtyard_bbox["x1"]),
+        float(courtyard_bbox["y1"]),
+        float(courtyard_bbox["x2"]),
+        float(courtyard_bbox["y2"]),
+    )
+    cw = _fmt_mm(float(courtyard_bbox.get("width", 0.05)))
+    fx1, fy1, fx2, fy2 = (
+        float(fab_bbox["x1"]),
+        float(fab_bbox["y1"]),
+        float(fab_bbox["x2"]),
+        float(fab_bbox["y2"]),
+    )
+    fw = _fmt_mm(float(fab_bbox.get("width", 0.1)))
+    rx, ry = (ref_pos[0], ref_pos[1]) if ref_pos and len(ref_pos) >= 2 else (0.0, cy1 - 1.0)
+    vx, vy = (value_pos[0], value_pos[1]) if value_pos and len(value_pos) >= 2 else (0.0, cy2 + 1.0)
+    fcx = (fx1 + fx2) / 2.0
+    fcy = (fy1 + fy2) / 2.0
+
+    lines: list[str] = [
+        f'(footprint "{_q(name)}"',
+        "\t(version 20260206)",
+        '\t(generator "pcbnew")',
+        '\t(generator_version "10.0")',
+        '\t(layer "F.Cu")',
+    ]
+    if descr:
+        lines.append(f'\t(descr "{_q(descr)}")')
+    if tags:
+        lines.append(f'\t(tags "{_q(tags)}")')
+    lines.extend([
+        '\t(property "Reference" "REF**"',
+        f"\t\t(at {_fmt_mm(rx)} {_fmt_mm(ry)} 0)",
+        '\t\t(layer "F.SilkS")',
+        f'\t\t(uuid "{uuid.uuid4()}")',
+        "\t\t(effects",
+        "\t\t\t(font",
+        "\t\t\t\t(size 1 1)",
+        "\t\t\t\t(thickness 0.15)",
+        "\t\t\t)",
+        "\t\t)",
+        "\t)",
+        f'\t(property "Value" "{_q(name)}"',
+        f"\t\t(at {_fmt_mm(vx)} {_fmt_mm(vy)} 0)",
+        '\t\t(layer "F.Fab")',
+        f'\t\t(uuid "{uuid.uuid4()}")',
+        "\t\t(effects",
+        "\t\t\t(font",
+        "\t\t\t\t(size 1 1)",
+        "\t\t\t\t(thickness 0.15)",
+        "\t\t\t)",
+        "\t\t)",
+        "\t)",
+        '\t(property "Datasheet" ""',
+        "\t\t(at 0 0 0)",
+        '\t\t(layer "F.Fab")',
+        "\t\t(hide yes)",
+        f'\t\t(uuid "{uuid.uuid4()}")',
+        "\t\t(effects (font (size 1.27 1.27) (thickness 0.15)))",
+        "\t)",
+        '\t(property "Description" ""',
+        "\t\t(at 0 0 0)",
+        '\t\t(layer "F.Fab")',
+        "\t\t(hide yes)",
+        f'\t\t(uuid "{uuid.uuid4()}")',
+        "\t\t(effects (font (size 1.27 1.27) (thickness 0.15)))",
+        "\t)",
+    ])
+    if attr:
+        lines.append(f"\t(attr {attr})")
+
+    for sl in silkscreen_lines or []:
+        sw = _fmt_mm(float(sl.get("width", 0.12)))
+        lines.extend([
+            "\t(fp_line",
+            f"\t\t(start {_fmt_mm(float(sl['x1']))} {_fmt_mm(float(sl['y1']))})",
+            f"\t\t(end {_fmt_mm(float(sl['x2']))} {_fmt_mm(float(sl['y2']))})",
+            f"\t\t(stroke (width {sw}) (type solid))",
+            '\t\t(layer "F.SilkS")',
+            f'\t\t(uuid "{uuid.uuid4()}")',
+            "\t)",
+        ])
+    for sc in silkscreen_circles or []:
+        scx, scy, sr = float(sc["cx"]), float(sc["cy"]), float(sc["r"])
+        sw = _fmt_mm(float(sc.get("width", 0.12)))
+        sfill = str(sc.get("fill", "yes"))
+        lines.extend([
+            "\t(fp_circle",
+            f"\t\t(center {_fmt_mm(scx)} {_fmt_mm(scy)})",
+            f"\t\t(end {_fmt_mm(scx + sr)} {_fmt_mm(scy)})",
+            f"\t\t(stroke (width {sw}) (type solid))",
+            f"\t\t(fill {sfill})",
+            '\t\t(layer "F.SilkS")',
+            f'\t\t(uuid "{uuid.uuid4()}")',
+            "\t)",
+        ])
+
+    lines.extend([
+        "\t(fp_rect",
+        f"\t\t(start {_fmt_mm(_snap_outward_001(cx1))} {_fmt_mm(_snap_outward_001(cy1))})",
+        f"\t\t(end {_fmt_mm(_snap_outward_001(cx2))} {_fmt_mm(_snap_outward_001(cy2))})",
+        f"\t\t(stroke (width {cw}) (type solid))",
+        "\t\t(fill no)",
+        '\t\t(layer "F.CrtYd")',
+        f'\t\t(uuid "{uuid.uuid4()}")',
+        "\t)",
+        "\t(fp_rect",
+        f"\t\t(start {_fmt_mm(fx1)} {_fmt_mm(fy1)})",
+        f"\t\t(end {_fmt_mm(fx2)} {_fmt_mm(fy2)})",
+        f"\t\t(stroke (width {fw}) (type solid))",
+        "\t\t(fill no)",
+        '\t\t(layer "F.Fab")',
+        f'\t\t(uuid "{uuid.uuid4()}")',
+        "\t)",
+        '\t(fp_text user "${REFERENCE}"',
+        f"\t\t(at {_fmt_mm(fcx)} {_fmt_mm(fcy)} 0)",
+        '\t\t(layer "F.Fab")',
+        f'\t\t(uuid "{uuid.uuid4()}")',
+        "\t\t(effects (font (size 1 1) (thickness 0.15)))",
+        "\t)",
+    ])
+
+    for p in pads:
+        pnum = str(p.get("number", ""))
+        ptype = str(p["type"])
+        pshape = str(p["shape"])
+        px, py = float(p["x"]), float(p["y"])
+        prot = float(p.get("rot", 0.0))
+        sx, sy = float(p["size_x"]), float(p["size_y"])
+        plyrs = " ".join(f'"{_q(l)}"' for l in p["layers"])
+        at_str = f"{_fmt_mm(px)} {_fmt_mm(py)}" + (f" {_fmt_mm(prot)}" if abs(prot) > 1e-6 else "")
+        lines.append(f'\t(pad "{_q(pnum)}" {ptype} {pshape}')
+        lines.append(f"\t\t(at {at_str})")
+        lines.append(f"\t\t(size {_fmt_mm(sx)} {_fmt_mm(sy)})")
+        if p.get("drill") is not None:
+            lines.append(f"\t\t(drill {_fmt_mm(float(p['drill']))})")
+        lines.append(f"\t\t(layers {plyrs})")
+        if pshape == "roundrect":
+            lines.append(f"\t\t(roundrect_rratio {_fmt_mm(float(p.get('rratio', 0.25)))})")
+        lines.append(f'\t\t(uuid "{uuid.uuid4()}")')
+        lines.append("\t)")
+
+    if model_path:
+        lines.extend([
+            f'\t(model "{_q(model_path)}"',
+            "\t\t(offset (xyz 0 0 0))",
+            "\t\t(scale (xyz 1 1 1))",
+            "\t\t(rotate (xyz 0 0 0))",
+            "\t)",
+        ])
+    lines.append("\t(embedded_fonts no)")
+    lines.append(")")
+    raw = ("\n".join(lines) + "\n").encode("utf-8")
+    tree = _cst.parse(raw)
+    if not tree.lists or tree.lists[0].head != "footprint":
+        raise ToolError("Generated footprint failed CST parse validation.")
+    _atomic_write(fp_p, raw)
+    return {
+        "footprint_path": str(fp_p),
+        "name": name,
+        "pad_count": len(pads),
+    }
+
+
+@mcp.tool(annotations=_DESTRUCTIVE)
+def remove_footprint(pretty_dir: str, name: str) -> dict:
+    """Remove a .kicad_mod file from a .pretty library directory.
+
+    Args:
+        pretty_dir: Path to .pretty directory
+        name: Footprint stem (without .kicad_mod extension)
+    """
+    pretty_p = Path(pretty_dir).resolve()
+    if not pretty_p.is_dir():
+        raise ToolError(f"'{pretty_dir}' is not a directory.")
+    if not re.fullmatch(r"[A-Za-z0-9._+-]+", name):
+        raise ToolError(f"Invalid footprint name: '{name}'")
+    fp_p = pretty_p / f"{name}.kicad_mod"
+    if not fp_p.exists():
+        return {"removed": False, "footprint_path": str(fp_p)}
+    fp_p.unlink()
+    return {"removed": True, "footprint_path": str(fp_p)}
+
+
 # ── Entry point ───────────────────────────────────────────────────
 
 

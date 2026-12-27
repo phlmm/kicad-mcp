@@ -4336,6 +4336,9 @@ def set_project_board_design_rules(
     rules.update(updates)
     rsev = ds.setdefault("rule_severities", {})
     rsev["missing_courtyard"] = "error"
+    # DFA-08 resizes silkscreen text to 0.80/0.15 mm and DFA-09 syncs native KiCad 10
+    # variant overrides, which intentionally differs from stock 1.00 mm library footprints.
+    rsev["lib_footprint_mismatch"] = "ignore"
     if isinstance(rsev.get("ignored_checks"), list):
         rsev["ignored_checks"] = [c for c in rsev["ignored_checks"] if c != "missing_courtyard"]
     if isinstance(ds.get("drc_exclusions"), list):
